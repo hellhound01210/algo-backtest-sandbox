@@ -52,5 +52,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: orvwb-v6-1yr-ledger
-          path: ORVWB_v6_1Yr_Backtest_Ledger.csv
+          path: ORVWB_v6_1Yr_*.csv
           if-no-files-found: warn
