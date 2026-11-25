@@ -1,52 +1,48 @@
 import os
 import time
 import pyotp
+import requests
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 from SmartApi import SmartConnect
 
 # ==========================================
-# 1. CONFIGURATION & UNIVERSE
+# 1. CONFIGURATION & HIGH-BETA NSE UNIVERSE
 # ==========================================
 INITIAL_CAPITAL = 100000.0
 SLIPPAGE_TICKS = 1
 TICK_SIZE = 0.05
 
-UNIVERSE = [
-    {"ticker": "HDFCBANK",  "exchange": "NSE", "token": "1333"},
-    {"ticker": "RELIANCE",  "exchange": "NSE", "token": "2885"},
-    {"ticker": "NIFTY",     "exchange": "NSE", "token": "99926000"},
-    {"ticker": "BANKNIFTY", "exchange": "NSE", "token": "99926009"},
+HIGH_BETA_SYMBOLS = [
+    "BAJFINANCE",
+    "JINDALSTEL",
+    "TRENT",
+    "SHRIRAMFIN",
+    "DLF",
+    "BEL",
 ]
 
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "365"))
+SCRIP_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 
 # ==========================================
-# 2. EXACT ANGEL ONE STATUTORY FEE MODEL
+# 2. EXACT ANGEL ONE MIS STATUTORY FEES
 # ==========================================
-def calc_angel_charges(buy_val: float, sell_val: float, mode: str) -> float:
+def calc_mis_charges(buy_val: float, sell_val: float) -> float:
     buy_brok = max(5.0, min(20.0, buy_val * 0.001))
     sell_brok = max(5.0, min(20.0, sell_val * 0.001))
     txn = (buy_val + sell_val) * 0.0000307
     sebi = (buy_val + sell_val) * 0.000001
     gst = 0.18 * (buy_brok + sell_brok + txn + sebi)
-
-    if mode == "1H_SWING_CNC":
-        stt = (buy_val + sell_val) * 0.001
-        stamp = buy_val * 0.00015
-        dp = 20.0 * 1.18  # INR 20 + 18% GST per delivery sell
-    else:  # 15M_INTRADAY_MIS
-        stt = sell_val * 0.00025
-        stamp = buy_val * 0.00003
-        dp = 0.0
-
-    return buy_brok + sell_brok + txn + sebi + gst + stt + stamp + dp
+    stt = sell_val * 0.00025       # 0.025% on sell leg only
+    stamp = buy_val * 0.00003      # 0.003% on buy leg only
+    return buy_brok + sell_brok + txn + sebi + gst + stt + stamp
 
 
 # ==========================================
-# 3. SMARTAPI CONNECTION & DATA FETCHER
+# 3. SMARTAPI LOGIN & DYNAMIC TOKEN RESOLVER
 # ==========================================
 def connect_smartapi() -> SmartConnect:
     api_key = os.getenv("ANGEL_HIST_API_KEY") or os.environ["ANGEL_API_KEY"]
@@ -63,9 +59,43 @@ def connect_smartapi() -> SmartConnect:
     return smart_api
 
 
-def fetch_candles(smart_api: SmartConnect, exchange: str, token: str, interval: str, days: int) -> pd.DataFrame:
-    # SmartAPI limits: FIFTEEN_MINUTE = 200d, ONE_HOUR = 400d
-    chunk_days = 150 if interval == "FIFTEEN_MINUTE" else 350
+def resolve_nse_tokens(symbols: list) -> list:
+    target_map = {f"{s}-EQ": s for s in symbols}
+    data = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(SCRIP_MASTER_URL, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            break
+        except Exception as e:
+            print(f"Scrip master fetch attempt {attempt + 1} failed: {e}")
+            time.sleep(2)
+
+    if not data:
+        raise RuntimeError("Could not download Angel One OpenAPIScripMaster.json")
+
+    resolved = []
+    found = set()
+    for row in data:
+        if row.get("exch_seg") == "NSE" and row.get("symbol") in target_map:
+            ticker = target_map[row["symbol"]]
+            if ticker not in found:
+                resolved.append({
+                    "ticker": ticker,
+                    "exchange": "NSE",
+                    "token": str(row["token"]),
+                })
+                found.add(ticker)
+
+    missing = set(symbols) - found
+    if missing:
+        print(f"Warning: tokens not found for {missing}")
+    return resolved
+
+
+def fetch_15m_candles(smart_api: SmartConnect, exchange: str, token: str, days: int) -> pd.DataFrame:
+    chunk_days = 150  # SmartAPI limit for FIFTEEN_MINUTE is 200 days/request
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days)
 
@@ -76,7 +106,7 @@ def fetch_candles(smart_api: SmartConnect, exchange: str, token: str, interval: 
         params = {
             "exchange": exchange,
             "symboltoken": token,
-            "interval": interval,
+            "interval": "FIFTEEN_MINUTE",
             "fromdate": curr_start.strftime("%Y-%m-%d 09:15"),
             "todate": curr_end.strftime("%Y-%m-%d 15:30"),
         }
@@ -98,7 +128,7 @@ def fetch_candles(smart_api: SmartConnect, exchange: str, token: str, interval: 
 
 
 # ==========================================
-# 4. WILDER INDICATORS
+# 4. INDICATORS (WILDER + INTRADAY VWAP)
 # ==========================================
 def rma(series: pd.Series, length: int) -> pd.Series:
     return series.ewm(alpha=1.0 / length, adjust=False).mean()
@@ -137,257 +167,213 @@ def calc_dmi(df: pd.DataFrame, length: int = 14):
     return di_plus.fillna(0.0), di_minus.fillna(0.0), adx.fillna(0.0)
 
 
-def calc_supertrend(df: pd.DataFrame, factor: float = 3.0, period: int = 10):
-    atr = calc_atr(df, period)
-    hl2 = (df["high"] + df["low"]) / 2.0
-    upper_basic = (hl2 + factor * atr).values
-    lower_basic = (hl2 - factor * atr).values
-    close = df["close"].values
+def add_intraday_vwap_and_orb(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["trade_date"] = df["timestamp"].dt.date
+    df["tp"] = (df["high"] + df["low"] + df["close"]) / 3.0
+    df["tp_vol"] = df["tp"] * df["volume"]
 
-    n = len(df)
-    upper_band = np.copy(upper_basic)
-    lower_band = np.copy(lower_basic)
-    direction = np.ones(n, dtype=int)
-    supertrend = np.zeros(n, dtype=float)
+    cum_tp_vol = df.groupby("trade_date")["tp_vol"].cumsum()
+    cum_vol = df.groupby("trade_date")["volume"].cumsum().replace(0, np.nan)
+    df["vwap"] = (cum_tp_vol / cum_vol).fillna(df["tp"])
 
-    for i in range(1, n):
-        if lower_basic[i] > lower_band[i - 1] or close[i - 1] < lower_band[i - 1]:
-            lower_band[i] = lower_basic[i]
-        else:
-            lower_band[i] = lower_band[i - 1]
-
-        if upper_basic[i] < upper_band[i - 1] or close[i - 1] > upper_band[i - 1]:
-            upper_band[i] = upper_basic[i]
-        else:
-            upper_band[i] = upper_band[i - 1]
-
-        prev_dir = direction[i - 1]
-        if prev_dir == 1:
-            direction[i] = -1 if close[i] > upper_band[i] else 1
-        else:
-            direction[i] = 1 if close[i] < lower_band[i] else -1
-
-        supertrend[i] = lower_band[i] if direction[i] == -1 else upper_band[i]
-
-    return pd.Series(supertrend, index=df.index), pd.Series(direction, index=df.index)
+    # First 15-minute candle (09:15) defines the daily Opening Range
+    first_bars = df.groupby("trade_date").first()[["high", "low"]].rename(
+        columns={"high": "orb_high", "low": "orb_low"}
+    )
+    df = df.merge(first_bars, on="trade_date", how="left")
+    return df
 
 
 # ==========================================
-# 5. ENGINE A: 15M HIGH-CONVICTION MIS INTRADAY
+# 5. TWO-WAY 15M HIGH-BETA MIS ENGINE
 # ==========================================
-def run_15m_mis(ticker: str, df_raw: pd.DataFrame):
-    df = df_raw.copy()
-    df["supertrend"], df["st_dir"] = calc_supertrend(df, 3.0, 10)
+def run_twoway_mis(ticker: str, df_raw: pd.DataFrame):
+    df = add_intraday_vwap_and_orb(df_raw)
     df["ema_fast"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema_slow"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["upper_box"] = df["high"].shift(1).rolling(12).max()
     df["atr"] = calc_atr(df, 14)
     df["rsi"] = calc_rsi(df["close"], 14)
     df["di_plus"], df["di_minus"], df["adx"] = calc_dmi(df, 14)
     df["vol_sma"] = df["volume"].rolling(20).mean()
-    df["prev_high"] = df["high"].shift(1)
-    has_volume = df["volume"].sum() > 0
+    df["box_high"] = df["high"].shift(1).rolling(10).max()
+    df["box_low"] = df["low"].shift(1).rolling(10).min()
 
     equity = INITIAL_CAPITAL
     peak_equity = INITIAL_CAPITAL
     max_dd_pct = 0.0
     total_fees = 0.0
 
-    in_pos = False
+    pos_side = None       # "LONG", "SHORT", or None
     qty = 0.0
     entry_price = 0.0
     entry_atr = 0.0
-    highest_run = 0.0
+    best_price = 0.0
     entry_time = None
-    pending_entry = False
+    pending_side = None
     last_trade_date = None
+
     trades = []
 
     for i in range(60, len(df)):
         row = df.iloc[i]
         ts = row["timestamp"]
-        cur_date = ts.date()
+        cur_date = row["trade_date"]
         bar_hm = ts.hour * 100 + ts.minute
 
         in_entry_window = 930 <= bar_hm <= 1330
         force_eod = bar_hm >= 1515
 
-        if pending_entry and force_eod:
-            pending_entry = False
+        if pending_side and force_eod:
+            pending_side = None
 
-        if pending_entry and not in_pos:
-            fill_price = row["open"] + (SLIPPAGE_TICKS * TICK_SIZE)
+        # 1. Execute pending market entry on current bar's Open
+        if pending_side and pos_side is None:
+            if pending_side == "LONG":
+                fill_price = row["open"] + (SLIPPAGE_TICKS * TICK_SIZE)
+                best_price = row["high"]
+            else:
+                fill_price = row["open"] - (SLIPPAGE_TICKS * TICK_SIZE)
+                best_price = row["low"]
+
             qty = equity / fill_price
             entry_price = fill_price
             entry_atr = row["atr"]
-            highest_run = row["high"]
             entry_time = ts
             last_trade_date = cur_date
-            in_pos = True
-            pending_entry = False
+            pos_side = pending_side
+            pending_side = None
 
-        if in_pos:
-            highest_run = max(highest_run, row["high"])
-            base_stop = max(row["supertrend"], entry_price - (entry_atr * 1.8))
-            be_armed = highest_run >= (entry_price + entry_atr * 1.6)
-            active_stop = max(base_stop, entry_price + entry_atr * 0.20) if be_armed else base_stop
-            target_price = entry_price + (entry_atr * 4.0)
-
+        # 2. Manage Open Position
+        if pos_side is not None:
             exit_price = None
             reason = None
-            if row["low"] <= active_stop:
-                exit_price = min(row["open"], active_stop) - (SLIPPAGE_TICKS * TICK_SIZE)
-                reason = "Stop / Trail"
-            elif row["high"] >= target_price:
-                exit_price = max(row["open"], target_price)
-                reason = "Target Hit"
-            elif force_eod:
-                exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
-                reason = "15:15 EOD Square-Off"
-            elif row["st_dir"] > 0:
-                exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
-                reason = "Trend Reversed"
+
+            if pos_side == "LONG":
+                best_price = max(best_price, row["high"])
+                hard_stop = entry_price - (entry_atr * 1.8)
+                be_armed = best_price >= (entry_price + entry_atr * 1.5)
+                trail_armed = best_price >= (entry_price + entry_atr * 2.5)
+
+                active_stop = hard_stop
+                if be_armed:
+                    active_stop = max(active_stop, entry_price + entry_atr * 0.25)
+                if trail_armed:
+                    active_stop = max(active_stop, best_price - entry_atr * 1.5)
+
+                target_price = entry_price + (entry_atr * 4.5)
+
+                if row["low"] <= active_stop:
+                    exit_price = min(row["open"], active_stop) - (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "Stop / Trail"
+                elif row["high"] >= target_price:
+                    exit_price = max(row["open"], target_price)
+                    reason = "Target Hit"
+                elif force_eod:
+                    exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "15:15 EOD Square-Off"
+                elif row["close"] < row["vwap"] and not be_armed:
+                    exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "VWAP Breakdown"
+
+                if exit_price is not None:
+                    buy_val = qty * entry_price
+                    sell_val = qty * exit_price
+                    gross_pnl = sell_val - buy_val
+
+            else:  # SHORT
+                best_price = min(best_price, row["low"])
+                hard_stop = entry_price + (entry_atr * 1.8)
+                be_armed = best_price <= (entry_price - entry_atr * 1.5)
+                trail_armed = best_price <= (entry_price - entry_atr * 2.5)
+
+                active_stop = hard_stop
+                if be_armed:
+                    active_stop = min(active_stop, entry_price - entry_atr * 0.25)
+                if trail_armed:
+                    active_stop = min(active_stop, best_price + entry_atr * 1.5)
+
+                target_price = entry_price - (entry_atr * 4.5)
+
+                if row["high"] >= active_stop:
+                    exit_price = max(row["open"], active_stop) + (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "Stop / Trail"
+                elif row["low"] <= target_price:
+                    exit_price = min(row["open"], target_price)
+                    reason = "Target Hit"
+                elif force_eod:
+                    exit_price = row["close"] + (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "15:15 EOD Square-Off"
+                elif row["close"] > row["vwap"] and not be_armed:
+                    exit_price = row["close"] + (SLIPPAGE_TICKS * TICK_SIZE)
+                    reason = "VWAP Reclaim"
+
+                if exit_price is not None:
+                    sell_val = qty * entry_price
+                    buy_val = qty * exit_price
+                    gross_pnl = sell_val - buy_val
 
             if exit_price is not None:
-                buy_val = qty * entry_price
-                sell_val = qty * exit_price
-                fees = calc_angel_charges(buy_val, sell_val, "15M_INTRADAY_MIS")
-                net_pnl = (sell_val - buy_val) - fees
+                fees = calc_mis_charges(buy_val, sell_val)
+                net_pnl = gross_pnl - fees
                 equity += net_pnl
                 total_fees += fees
 
                 peak_equity = max(peak_equity, equity)
                 max_dd_pct = max(max_dd_pct, ((peak_equity - equity) / peak_equity) * 100.0)
+
                 trades.append({
-                    "ticker": ticker, "engine": "15M_INTRADAY_MIS",
-                    "entry_time": entry_time, "exit_time": ts,
-                    "entry_price": round(entry_price, 2), "exit_price": round(exit_price, 2),
-                    "fees_inr": round(fees, 2), "net_pnl": round(net_pnl, 2), "reason": reason,
+                    "ticker": ticker,
+                    "side": pos_side,
+                    "entry_time": entry_time,
+                    "exit_time": ts,
+                    "entry_price": round(entry_price, 2),
+                    "exit_price": round(exit_price, 2),
+                    "fees_inr": round(fees, 2),
+                    "net_pnl": round(net_pnl, 2),
+                    "reason": reason,
                 })
-                in_pos = False
+                pos_side = None
                 continue
 
-        # Max 1 high-conviction trade per day
-        if (not in_pos) and in_entry_window and (last_trade_date != cur_date):
-            is_bull = (
-                row["st_dir"] < 0
-                and row["close"] > row["ema_slow"]
-                and row["ema_fast"] > row["ema_slow"]
-                and row["di_plus"] > row["di_minus"]
-                and row["adx"] >= 22.0
-            )
-            vol_ok = (not has_volume) or (row["volume"] > row["vol_sma"] * 1.15)
-            breakout = row["close"] > row["upper_box"] and row["close"] > row["open"] and row["rsi"] > 56.0
-            pullback = (
-                row["low"] <= (row["ema_fast"] + row["atr"] * 0.25)
-                and row["close"] > row["ema_fast"]
-                and row["close"] > row["prev_high"]
-                and row["close"] > row["open"]
-                and row["rsi"] > 52.0
-            )
-            if is_bull and vol_ok and (breakout or pullback):
-                pending_entry = True
+        # 3. Evaluate Entry Signals (Max 1 high-conviction trade per day)
+        if pos_side is None and in_entry_window and (last_trade_date != cur_date):
+            bar_range = row["high"] - row["low"]
+            vol_ok = row["volume"] >= (row["vol_sma"] * 1.20)
+            adx_ok = row["adx"] >= 22.0
 
-    return summarize(ticker, "15M_INTRADAY_MIS", equity, total_fees, max_dd_pct, trades), trades
+            if bar_range > 0 and vol_ok and adx_ok:
+                close_pos = (row["close"] - row["low"]) / bar_range
 
+                long_setup = (
+                    row["close"] > row["vwap"]
+                    and row["ema_fast"] > row["ema_slow"]
+                    and row["di_plus"] > row["di_minus"]
+                    and row["rsi"] > 58.0
+                    and row["close"] > row["open"]
+                    and close_pos >= 0.65
+                    and (row["close"] > row["orb_high"] or row["close"] > row["box_high"])
+                )
 
-# ==========================================
-# 6. ENGINE B: 1H POSITIONAL CNC SWING
-# ==========================================
-def run_1h_cnc(ticker: str, df_raw: pd.DataFrame):
-    df = df_raw.copy()
-    df["supertrend"], df["st_dir"] = calc_supertrend(df, 3.0, 10)
-    df["ema_macro"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["upper_box"] = df["high"].shift(1).rolling(20).max()
-    df["atr"] = calc_atr(df, 14)
-    df["rsi"] = calc_rsi(df["close"], 14)
-    df["di_plus"], df["di_minus"], df["adx"] = calc_dmi(df, 14)
+                short_setup = (
+                    row["close"] < row["vwap"]
+                    and row["ema_fast"] < row["ema_slow"]
+                    and row["di_minus"] > row["di_plus"]
+                    and row["rsi"] < 42.0
+                    and row["close"] < row["open"]
+                    and close_pos <= 0.35
+                    and (row["close"] < row["orb_low"] or row["close"] < row["box_low"])
+                )
 
-    equity = INITIAL_CAPITAL
-    peak_equity = INITIAL_CAPITAL
-    max_dd_pct = 0.0
-    total_fees = 0.0
+                if long_setup:
+                    pending_side = "LONG"
+                elif short_setup:
+                    pending_side = "SHORT"
 
-    in_pos = False
-    qty = 0.0
-    entry_price = 0.0
-    entry_atr = 0.0
-    highest_run = 0.0
-    entry_time = None
-    last_exit_bar = -999
-    pending_entry = False
-    trades = []
-
-    for i in range(60, len(df)):
-        row = df.iloc[i]
-        ts = row["timestamp"]
-
-        if pending_entry and not in_pos:
-            fill_price = row["open"] + (SLIPPAGE_TICKS * TICK_SIZE)
-            qty = equity / fill_price
-            entry_price = fill_price
-            entry_atr = row["atr"]
-            highest_run = row["high"]
-            entry_time = ts
-            in_pos = True
-            pending_entry = False
-
-        if in_pos:
-            highest_run = max(highest_run, row["high"])
-            ratchet_armed = highest_run >= (entry_price + entry_atr * 3.5)
-            locked_floor = entry_price + (entry_atr * 1.5)
-            trail_stop = highest_run - (entry_atr * 2.5)
-            active_stop = max(row["supertrend"], locked_floor, trail_stop) if ratchet_armed else row["supertrend"]
-
-            exit_price = None
-            reason = None
-            if row["low"] <= active_stop:
-                exit_price = min(row["open"], active_stop) - (SLIPPAGE_TICKS * TICK_SIZE)
-                reason = "Supertrend / Ratchet"
-            elif row["st_dir"] > 0:
-                exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
-                reason = "Trend Reversed"
-
-            if exit_price is not None:
-                buy_val = qty * entry_price
-                sell_val = qty * exit_price
-                fees = calc_angel_charges(buy_val, sell_val, "1H_SWING_CNC")
-                net_pnl = (sell_val - buy_val) - fees
-                equity += net_pnl
-                total_fees += fees
-
-                peak_equity = max(peak_equity, equity)
-                max_dd_pct = max(max_dd_pct, ((peak_equity - equity) / peak_equity) * 100.0)
-                trades.append({
-                    "ticker": ticker, "engine": "1H_SWING_CNC",
-                    "entry_time": entry_time, "exit_time": ts,
-                    "entry_price": round(entry_price, 2), "exit_price": round(exit_price, 2),
-                    "fees_inr": round(fees, 2), "net_pnl": round(net_pnl, 2), "reason": reason,
-                })
-                in_pos = False
-                last_exit_bar = i
-                continue
-
-        # Cooldown of 8 trading hours (~1.1 days)
-        if (not in_pos) and ((i - last_exit_bar) >= 8):
-            is_bull = (
-                row["st_dir"] < 0
-                and row["close"] > row["ema_macro"]
-                and row["di_plus"] > row["di_minus"]
-                and row["adx"] >= 20.0
-            )
-            breakout = row["close"] > row["upper_box"] and row["close"] > row["open"] and row["rsi"] > 55.0
-            if is_bull and breakout:
-                pending_entry = True
-
-    return summarize(ticker, "1H_SWING_CNC", equity, total_fees, max_dd_pct, trades), trades
-
-
-# ==========================================
-# 7. SUMMARY & SHOOTOUT WINNER
-# ==========================================
-def summarize(ticker: str, engine: str, equity: float, total_fees: float, max_dd_pct: float, trades: list):
+    # Summarize Performance
     total_trades = len(trades)
+    long_trades = [t for t in trades if t["side"] == "LONG"]
+    short_trades = [t for t in trades if t["side"] == "SHORT"]
     wins = [t["net_pnl"] for t in trades if t["net_pnl"] > 0]
     losses = [t["net_pnl"] for t in trades if t["net_pnl"] <= 0]
 
@@ -398,7 +384,7 @@ def summarize(ticker: str, engine: str, equity: float, total_fees: float, max_dd
     net_profit = equity - INITIAL_CAPITAL
     net_pct = (net_profit / INITIAL_CAPITAL) * 100.0
 
-    if total_trades < 6:
+    if total_trades < 10:
         verdict = "LOW SAMPLE"
     elif pf >= 1.30 and max_dd_pct < 15.0 and net_profit > 0:
         verdict = "DEPLOYABLE"
@@ -407,9 +393,9 @@ def summarize(ticker: str, engine: str, equity: float, total_fees: float, max_dd
     else:
         verdict = "SKIP"
 
-    return {
+    summary = {
         "Ticker": ticker,
-        "Engine": engine,
+        "L/S": f"{len(long_trades)}/{len(short_trades)}",
         "Trades": total_trades,
         "Win %": round(win_rate, 1),
         "PF": round(pf, 2),
@@ -419,27 +405,30 @@ def summarize(ticker: str, engine: str, equity: float, total_fees: float, max_dd
         "Max DD %": round(max_dd_pct, 2),
         "Verdict": verdict,
     }
+    return summary, trades
 
 
+# ==========================================
+# 6. MAIN RUNNER
+# ==========================================
 def main():
     smart_api = connect_smartapi()
+    universe = resolve_nse_tokens(HIGH_BETA_SYMBOLS)
+
     summaries = []
     all_trades = []
 
-    for item in UNIVERSE:
+    for item in universe:
         ticker = item["ticker"]
-        print(f"Fetching {LOOKBACK_DAYS}d 15m & 1H data for {ticker}...")
-        df_15m = fetch_candles(smart_api, item["exchange"], item["token"], "FIFTEEN_MINUTE", LOOKBACK_DAYS)
-        df_1h = fetch_candles(smart_api, item["exchange"], item["token"], "ONE_HOUR", LOOKBACK_DAYS)
+        print(f"Fetching {LOOKBACK_DAYS}d 15m data for {ticker} (token {item['token']})...")
+        df = fetch_15m_candles(smart_api, item["exchange"], item["token"], LOOKBACK_DAYS)
+        if df.empty or len(df) < 100:
+            print(f"Skipping {ticker}: insufficient data ({len(df)} rows).")
+            continue
 
-        if len(df_15m) >= 80:
-            s_15, t_15 = run_15m_mis(ticker, df_15m)
-            summaries.append(s_15)
-            all_trades.extend(t_15)
-        if len(df_1h) >= 80:
-            s_1h, t_1h = run_1h_cnc(ticker, df_1h)
-            summaries.append(s_1h)
-            all_trades.extend(t_1h)
+        summary, trades = run_twoway_mis(ticker, df)
+        summaries.append(summary)
+        all_trades.extend(trades)
 
     summary_df = pd.DataFrame(summaries)
     ledger_df = pd.DataFrame(all_trades)
@@ -447,33 +436,28 @@ def main():
     summary_df.to_csv("v3_stress_summary.csv", index=False)
     ledger_df.to_csv("v3_stress_ledger.csv", index=False)
 
-    # Aggregate shootout totals per engine
-    agg = summary_df.groupby("Engine", as_index=False).agg({
-        "Trades": "sum",
-        "Fees": "sum",
-        "Net (INR)": "sum",
-        "Ret %": "mean",
-        "PF": "mean",
-        "Max DD %": "max",
-    }).round(2)
+    total_net = summary_df["Net (INR)"].sum() if not summary_df.empty else 0.0
+    total_fees = summary_df["Fees"].sum() if not summary_df.empty else 0.0
+    avg_pf = summary_df["PF"].mean() if not summary_df.empty else 0.0
+    long_pnl = sum(t["net_pnl"] for t in all_trades if t["side"] == "LONG")
+    short_pnl = sum(t["net_pnl"] for t in all_trades if t["side"] == "SHORT")
 
-    winner_row = agg.sort_values("Net (INR)", ascending=False).iloc[0]
-    winner_banner = f"WINNER: {winner_row['Engine']} | Total Net: INR {winner_row['Net (INR)']} | Avg Return: {winner_row['Ret %']}% | Total Fees: INR {winner_row['Fees']}"
+    md_table = summary_df.to_markdown(index=False) if not summary_df.empty else "No results generated."
+    footer = (
+        f"PORTFOLIO TOTAL ({LOOKBACK_DAYS}d, 1x Cash) | "
+        f"Net: INR {round(total_net, 0)} | Fees: INR {round(total_fees, 0)} | "
+        f"Avg PF: {round(avg_pf, 2)} | Long Net: INR {round(long_pnl, 0)} | Short Net: INR {round(short_pnl, 0)}"
+    )
 
-    md_main = summary_df.to_markdown(index=False)
-    md_agg = agg.to_markdown(index=False)
-
-    print(f"\n=== {LOOKBACK_DAYS}-DAY SHOOTOUT: 15m MIS vs 1H CNC ===")
-    print(md_main)
-    print("\n=== PORTFOLIO TOTALS ===")
-    print(md_agg)
-    print("\n" + winner_banner)
+    print(f"\n=== TWO-WAY 15M HIGH-BETA MIS BACKTEST ({LOOKBACK_DAYS} DAYS) ===")
+    print(md_table)
+    print("\n" + footer)
 
     gh_summary = os.getenv("GITHUB_STEP_SUMMARY")
     if gh_summary:
         with open(gh_summary, "a", encoding="utf-8") as f:
-            f.write(f"## {LOOKBACK_DAYS}-Day Shootout: 15m MIS Intraday vs 1H CNC Swing\n\n")
-            f.write(md_main + "\n\n### Portfolio Totals\n\n" + md_agg + f"\n\n**{winner_banner}**\n")
+            f.write(f"## Two-Way 15m High-Beta MIS Backtest ({LOOKBACK_DAYS} Days)\n\n")
+            f.write(md_table + f"\n\n**{footer}**\n")
 
 
 if __name__ == "__main__":
