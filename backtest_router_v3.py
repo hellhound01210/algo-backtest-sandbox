@@ -7,37 +7,58 @@ from datetime import datetime, timedelta
 from SmartApi import SmartConnect
 
 # ==========================================
-# 1. CONFIGURATION & NSE INSTRUMENT TOKENS
+# 1. CONFIGURATION & ACTIVE UNIVERSE
 # ==========================================
 INITIAL_CAPITAL = 100000.0
-COMMISSION_PCT = 0.0003   # 0.03% per side (brokerage + STT + charges)
 SLIPPAGE_TICKS = 1
 TICK_SIZE = 0.05
 
-# Standard Angel One NSE Symbol Tokens
+# Four validated winners (SBIN removed after 60d SKIP verdict)
 UNIVERSE = [
     {"ticker": "HDFCBANK",  "exchange": "NSE", "token": "1333"},
     {"ticker": "RELIANCE",  "exchange": "NSE", "token": "2885"},
-    {"ticker": "SBIN",      "exchange": "NSE", "token": "3045"},
     {"ticker": "NIFTY",     "exchange": "NSE", "token": "99926000"},
     {"ticker": "BANKNIFTY", "exchange": "NSE", "token": "99926009"},
 ]
 
-LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "60"))
+LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "180"))
+TEST_MODE = os.getenv("TEST_MODE", "BOTH").upper()  # BOTH, SWING_CNC, or INTRADAY_MIS
 
 
 # ==========================================
-# 2. ANGEL ONE SMARTAPI DATA FETCHER
+# 2. REALISTIC ANGEL ONE FEE CALCULATOR
+# ==========================================
+def calc_angel_charges(buy_val: float, sell_val: float, mode: str) -> float:
+    buy_brok = max(5.0, min(20.0, buy_val * 0.001))
+    sell_brok = max(5.0, min(20.0, sell_val * 0.001))
+    txn = (buy_val + sell_val) * 0.0000307
+    sebi = (buy_val + sell_val) * 0.000001
+    gst = 0.18 * (buy_brok + sell_brok + txn + sebi)
+
+    if mode == "SWING_CNC":
+        stt = (buy_val + sell_val) * 0.001
+        stamp = buy_val * 0.00015
+        dp = 20.0 * 1.18  # INR 20 + 18% GST per delivery sell
+    else:  # INTRADAY_MIS
+        stt = sell_val * 0.00025
+        stamp = buy_val * 0.00003
+        dp = 0.0
+
+    return buy_brok + sell_brok + txn + sebi + gst + stt + stamp + dp
+
+
+# ==========================================
+# 3. ANGEL ONE SMARTAPI DATA FETCHER
 # ==========================================
 def connect_smartapi() -> SmartConnect:
-    api_key = os.environ["ANGEL_API_KEY"]
+    api_key = os.getenv("ANGEL_HIST_API_KEY") or os.environ["ANGEL_API_KEY"]
     client_code = os.environ["ANGEL_CLIENT_CODE"]
     pin = os.environ["ANGEL_PIN"]
     totp_secret = os.environ["ANGEL_TOTP_SECRET"]
 
-    smart_api = SmartConnect(api_key=api_key)
-    totp = pyotp.TOTP(totp_secret).now()
-    session = smart_api.generateSession(client_code, pin, totp)
+    smart_api = SmartConnect(api_key=api_key.strip())
+    totp = pyotp.TOTP(totp_secret.strip()).now()
+    session = smart_api.generateSession(client_code.strip(), pin.strip(), totp)
 
     if not session.get("status"):
         raise RuntimeError(f"SmartAPI login failed: {session}")
@@ -62,7 +83,7 @@ def fetch_5m_candles(smart_api: SmartConnect, exchange: str, token: str, days: i
         resp = smart_api.getCandleData(params)
         if resp.get("status") and resp.get("data"):
             chunks.extend(resp["data"])
-        time.sleep(0.5)  # Respect SmartAPI 3 req/sec rate limit
+        time.sleep(0.8)  # Safe rate limit for 180d+ multi-chunk requests
         curr_start = curr_end + timedelta(minutes=5)
 
     if not chunks:
@@ -77,7 +98,7 @@ def fetch_5m_candles(smart_api: SmartConnect, exchange: str, token: str, days: i
 
 
 # ==========================================
-# 3. TRADINGVIEW-PARITY INDICATORS (WILDER)
+# 4. TRADINGVIEW-PARITY INDICATORS (WILDER)
 # ==========================================
 def rma(series: pd.Series, length: int) -> pd.Series:
     return series.ewm(alpha=1.0 / length, adjust=False).mean()
@@ -128,7 +149,7 @@ def calc_supertrend(df: pd.DataFrame, factor: float = 3.0, period: int = 10):
     n = len(df)
     upper_band = np.copy(upper_basic)
     lower_band = np.copy(lower_basic)
-    direction = np.ones(n, dtype=int)  # -1 = Bull, +1 = Bear
+    direction = np.ones(n, dtype=int)
     supertrend = np.zeros(n, dtype=float)
 
     for i in range(1, n):
@@ -154,43 +175,39 @@ def calc_supertrend(df: pd.DataFrame, factor: float = 3.0, period: int = 10):
 
 
 # ==========================================
-# 4. MASTER AUTO-ROUTER v3 BACKTEST ENGINE
+# 5. DUAL-MODE BACKTEST ENGINE
 # ==========================================
-def run_backtest(ticker: str, df: pd.DataFrame):
+def run_backtest(ticker: str, df_raw: pd.DataFrame, mode: str):
     t_upper = ticker.upper()
     is_reliance = "RELIANCE" in t_upper
-    is_sbin = "SBIN" in t_upper
     is_banknifty = "BANK" in t_upper
     is_nifty50 = ("NIFTY" in t_upper) and (not is_banknifty)
 
     donchian_len = 24 if is_reliance else 20
     adx_min = 20 if (is_reliance or is_nifty50) else 18
-    cooldown = 4 if is_reliance else (14 if is_nifty50 else (8 if is_sbin else 10))
-    use_pullback = (not is_reliance) and (not is_sbin)
+    cooldown = 4 if is_reliance else (14 if is_nifty50 else 10)
+    use_pullback = not is_reliance
 
     profile = (
         "BREAKOUT (v3)" if is_reliance
-        else "PSU DIP ACCUMULATOR" if is_sbin
         else "APEX NIFTY (v3)" if is_nifty50
-        else "APEX HYBRID (Locked)"
+        else "APEX HYBRID"
     )
 
-    df = df.copy()
+    df = df_raw.copy()
     df["supertrend"], df["st_dir"] = calc_supertrend(df, 3.0, 10)
     df["upper_box"] = df["high"].shift(1).rolling(donchian_len).max()
     df["ema_fast"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema_mid"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ema_macro"] = df["close"].ewm(span=100, adjust=False).mean()
     df["atr"] = calc_atr(df, 14)
     df["rsi"] = calc_rsi(df["close"], 14)
-    df["rsi_fast"] = calc_rsi(df["close"], 5)
-    df["rsi_fast_low3"] = df["rsi_fast"].rolling(3).min()
     df["di_plus"], df["di_minus"], df["adx"] = calc_dmi(df, 14)
     df["prev_high"] = df["high"].shift(1)
 
     equity = INITIAL_CAPITAL
     peak_equity = INITIAL_CAPITAL
     max_dd_pct = 0.0
+    total_fees = 0.0
 
     in_pos = False
     qty = 0.0
@@ -207,21 +224,29 @@ def run_backtest(ticker: str, df: pd.DataFrame):
         row = df.iloc[i]
         ts = row["timestamp"]
         bar_hm = ts.hour * 100 + ts.minute
-        in_safe_hours = not (915 <= bar_hm < 925)
+
+        if mode == "INTRADAY_MIS":
+            in_entry_window = 925 <= bar_hm < 1445
+            force_eod_exit = bar_hm >= 1515
+        else:
+            in_entry_window = not (915 <= bar_hm < 925)
+            force_eod_exit = False
+
+        # Cancel pending entry if intraday cutoff hit
+        if pending_entry and force_eod_exit:
+            pending_entry = False
 
         # 1. Execute pending market entry on current bar's Open
         if pending_entry and not in_pos:
             fill_price = row["open"] + (SLIPPAGE_TICKS * TICK_SIZE)
             qty = equity / fill_price
-            entry_comm = (qty * fill_price) * COMMISSION_PCT
-            equity -= entry_comm
             entry_price = fill_price
             highest_run = row["high"]
             entry_time = ts
             in_pos = True
             pending_entry = False
 
-        # 2. Manage open position intrabar & on close
+        # 2. Manage open position
         if in_pos:
             highest_run = max(highest_run, row["high"])
             atr_val = row["atr"]
@@ -232,11 +257,6 @@ def run_backtest(ticker: str, df: pd.DataFrame):
                 be_armed = highest_run >= (signal_close + atr_val * 1.5)
                 active_stop = max(st_val, signal_close + atr_val * 0.15) if be_armed else st_val
                 target_price = signal_close + (atr_val * 4.5)
-            elif is_sbin:
-                hard_stop = signal_close - (atr_val * 2.2)
-                be_armed = highest_run >= (signal_close + atr_val * 1.2)
-                active_stop = max(hard_stop, signal_close + atr_val * 0.15) if be_armed else hard_stop
-                target_price = signal_close + (atr_val * 2.4)
             else:
                 ratchet_armed = highest_run >= (signal_close + atr_val * 3.0)
                 locked_floor = signal_close + (atr_val * 1.2)
@@ -247,25 +267,28 @@ def run_backtest(ticker: str, df: pd.DataFrame):
             exit_price = None
             exit_reason = None
 
-            # Conservative intrabar fill priority: Stop checked before Target
             if row["low"] <= active_stop:
                 exit_price = min(row["open"], active_stop) - (SLIPPAGE_TICKS * TICK_SIZE)
                 exit_reason = "Stop / Trail"
             elif row["high"] >= target_price:
                 exit_price = max(row["open"], target_price)
                 exit_reason = "Target Hit"
-            elif (not is_sbin) and is_bear_st:
+            elif force_eod_exit:
+                exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
+                exit_reason = "15:15 EOD Square-Off"
+            elif is_bear_st:
                 exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
                 exit_reason = "Trend Reversed"
-            elif is_sbin and row["close"] < row["ema_macro"]:
-                exit_price = row["close"] - (SLIPPAGE_TICKS * TICK_SIZE)
-                exit_reason = "Macro Support Broken"
 
             if exit_price is not None:
-                gross_pnl = (exit_price - entry_price) * qty
-                exit_comm = (qty * exit_price) * COMMISSION_PCT
-                net_pnl = gross_pnl - exit_comm - (qty * entry_price * COMMISSION_PCT)
-                equity += gross_pnl - exit_comm
+                buy_val = qty * entry_price
+                sell_val = qty * exit_price
+                fees = calc_angel_charges(buy_val, sell_val, mode)
+                gross_pnl = sell_val - buy_val
+                net_pnl = gross_pnl - fees
+
+                equity += net_pnl
+                total_fees += fees
 
                 peak_equity = max(peak_equity, equity)
                 dd_pct = ((peak_equity - equity) / peak_equity) * 100.0
@@ -273,11 +296,13 @@ def run_backtest(ticker: str, df: pd.DataFrame):
 
                 trades.append({
                     "ticker": ticker,
+                    "mode": mode,
                     "profile": profile,
                     "entry_time": entry_time,
                     "exit_time": ts,
                     "entry_price": round(entry_price, 2),
                     "exit_price": round(exit_price, 2),
+                    "fees_inr": round(fees, 2),
                     "net_pnl": round(net_pnl, 2),
                     "reason": exit_reason,
                 })
@@ -286,21 +311,12 @@ def run_backtest(ticker: str, df: pd.DataFrame):
                 continue
 
         # 3. Evaluate Entry Signal on Bar Close
-        if (not in_pos) and in_safe_hours and ((i - last_exit_bar) >= cooldown):
+        if (not in_pos) and in_entry_window and ((i - last_exit_bar) >= cooldown):
             is_bull_st = row["st_dir"] < 0
             if is_reliance:
                 ema_align = row["close"] > row["ema_macro"]
                 is_macro_bull = is_bull_st and ema_align and (row["di_plus"] > row["di_minus"]) and (row["adx"] >= adx_min)
                 signal = is_macro_bull and (row["close"] > row["upper_box"])
-            elif is_sbin:
-                is_macro_bull = (row["close"] > row["ema_macro"]) and (row["ema_mid"] > row["ema_macro"])
-                signal = (
-                    is_macro_bull
-                    and (row["rsi_fast_low3"] < 35.0)
-                    and (row["close"] > row["open"])
-                    and (row["close"] > row["prev_high"])
-                    and (row["close"] < row["upper_box"])
-                )
             else:
                 ema_align = (row["close"] > row["ema_macro"]) and (row["ema_fast"] > row["ema_macro"])
                 is_macro_bull = is_bull_st and ema_align and (row["di_plus"] > row["di_minus"]) and (row["adx"] >= adx_min)
@@ -331,8 +347,8 @@ def run_backtest(ticker: str, df: pd.DataFrame):
     net_profit = equity - INITIAL_CAPITAL
     net_pct = (net_profit / INITIAL_CAPITAL) * 100.0
 
-    if total_trades < 8:
-        verdict = "NEEDS DATA (<8)"
+    if total_trades < 10:
+        verdict = "NEEDS DATA"
     elif pf >= 1.30 and max_dd_pct < 15.0 and net_profit > 0:
         verdict = "DEPLOYABLE"
     elif pf >= 1.05 and net_profit > 0:
@@ -342,11 +358,12 @@ def run_backtest(ticker: str, df: pd.DataFrame):
 
     summary = {
         "Ticker": ticker,
-        "Profile": profile,
+        "Mode": mode,
         "Trades": total_trades,
-        "Win Rate %": round(win_rate, 2),
-        "Profit Factor": round(pf, 2),
-        "Net Profit (INR)": round(net_profit, 2),
+        "Win %": round(win_rate, 2),
+        "PF": round(pf, 2),
+        "Fees (INR)": round(total_fees, 0),
+        "Net (INR)": round(net_profit, 0),
         "Return %": round(net_pct, 2),
         "Max DD %": round(max_dd_pct, 2),
         "Verdict": verdict,
@@ -355,10 +372,12 @@ def run_backtest(ticker: str, df: pd.DataFrame):
 
 
 # ==========================================
-# 5. MAIN RUNNER & REPORT GENERATOR
+# 6. MAIN RUNNER
 # ==========================================
 def main():
     smart_api = connect_smartapi()
+    modes_to_run = ["SWING_CNC", "INTRADAY_MIS"] if TEST_MODE == "BOTH" else [TEST_MODE]
+
     summaries = []
     all_trades = []
 
@@ -367,28 +386,28 @@ def main():
         print(f"Fetching {LOOKBACK_DAYS}d 5m data for {ticker}...")
         df = fetch_5m_candles(smart_api, item["exchange"], item["token"], LOOKBACK_DAYS)
         if df.empty or len(df) < 120:
-            print(f"Skipping {ticker}: insufficient candle data ({len(df)} rows).")
+            print(f"Skipping {ticker}: insufficient data ({len(df)} rows).")
             continue
 
-        summary, trades = run_backtest(ticker, df)
-        summaries.append(summary)
-        all_trades.extend(trades)
+        for mode in modes_to_run:
+            summary, trades = run_backtest(ticker, df, mode)
+            summaries.append(summary)
+            all_trades.extend(trades)
 
     summary_df = pd.DataFrame(summaries)
     ledger_df = pd.DataFrame(all_trades)
 
-    summary_df.to_csv("v3_summary_report.csv", index=False)
-    ledger_df.to_csv("v3_trade_ledger.csv", index=False)
+    summary_df.to_csv("v3_stress_summary.csv", index=False)
+    ledger_df.to_csv("v3_stress_ledger.csv", index=False)
 
     md_table = summary_df.to_markdown(index=False) if not summary_df.empty else "No results generated."
-    print("\n=== MASTER AUTO-ROUTER v3 BACKTEST REPORT ===")
+    print(f"\n=== {LOOKBACK_DAYS}-DAY STRESS TEST ({TEST_MODE}) ===")
     print(md_table)
 
-    # Publish directly to GitHub Actions Step Summary if running in CI
     gh_summary = os.getenv("GITHUB_STEP_SUMMARY")
     if gh_summary:
         with open(gh_summary, "a", encoding="utf-8") as f:
-            f.write(f"## Master Auto-Router v3 Backtest Report ({LOOKBACK_DAYS} Days, 5m)\n\n")
+            f.write(f"## Master Auto-Router v3 — {LOOKBACK_DAYS}-Day Stress Test ({TEST_MODE})\n\n")
             f.write(md_table + "\n")
 
 
