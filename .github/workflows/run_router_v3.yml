@@ -1,0 +1,46 @@
+name: Run Master Auto-Router v3 Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "Number of historical calendar days to backtest (5m candles)"
+        required: true
+        default: "60"
+        type: string
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt tabulate
+
+      - name: Execute Master Auto-Router v3 Backtest
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days }}
+        run: python backtest_router_v3.py
+
+      - name: Upload Backtest Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: router-v3-backtest-reports
+          path: |
+            v3_summary_report.csv
+            v3_trade_ledger.csv
