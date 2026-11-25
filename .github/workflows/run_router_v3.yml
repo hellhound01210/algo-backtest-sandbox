@@ -6,7 +6,7 @@ on:
       lookback_days:
         description: "Historical calendar days to backtest (5m candles)"
         required: true
-        default: "180"
+        default: "365"
         type: string
       test_mode:
         description: "Execution & Angel One cost mode"
