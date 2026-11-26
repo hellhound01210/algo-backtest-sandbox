@@ -90,8 +90,7 @@ def rolling_log_r2(close: pd.DataFrame, window: int = 90) -> pd.DataFrame:
     """Vectorized R^2 of log-price vs time; clamped to 0 for negative slopes."""
     log_p = np.log(close.replace(0, np.nan))
     x = np.arange(window, dtype=float)
-    x_mean = x.mean()
-    x_demean = x - x_mean
+    x_demean = x - x.mean()
     x_ss = np.sum(x_demean ** 2)
 
     out = np.full(log_p.shape, np.nan)
@@ -177,7 +176,6 @@ def run_backtest(
     sector_cap: float = 0.30,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, float]:
     opens = fields["Open"]
-    highs = fields["High"]
     lows = fields["Low"]
     closes = fields["Close"]
     dates = closes.index
@@ -231,7 +229,8 @@ def run_backtest(
                 trades.append({
                     "entry_date": dates[pos.entry_idx], "exit_date": dt, "ticker": t,
                     "sleeve": "B", "shares": pos.shares, "entry": pos.entry_price,
-                    "exit": fill, "pnl": (fill - pos.entry_price) * pos.shares - cost - (pos.entry_price * pos.shares * cost_per_side),
+                    "exit": fill,
+                    "pnl": (fill - pos.entry_price) * pos.shares - cost - (pos.entry_price * pos.shares * cost_per_side),
                     "reason": "SMA5_OR_TIME",
                 })
                 del positions[t]
@@ -257,7 +256,8 @@ def run_backtest(
                     trades.append({
                         "entry_date": dates[pos.entry_idx], "exit_date": dt, "ticker": t,
                         "sleeve": "A", "shares": pos.shares, "entry": pos.entry_price,
-                        "exit": fill, "pnl": (fill - pos.entry_price) * pos.shares - cost - (pos.entry_price * pos.shares * cost_per_side),
+                        "exit": fill,
+                        "pnl": (fill - pos.entry_price) * pos.shares - cost - (pos.entry_price * pos.shares * cost_per_side),
                         "reason": "RANK_EXIT",
                     })
                     del positions[t]
@@ -267,7 +267,6 @@ def run_backtest(
                 held_a = [t for t, p in positions.items() if p.sleeve == "A"]
                 target_a_list = list(held_a)
 
-                # Sector exposure tracking by slot count proxy (enforced strictly during sizing)
                 sector_counts: Dict[str, int] = {}
                 for t in target_a_list:
                     sec = UNIVERSE_SECTORS.get(t, "OTHER")
@@ -300,8 +299,7 @@ def run_backtest(
                         if pd.isna(fill) or fill <= 0:
                             continue
                         alloc = sleeve_a_capital * (inv_vols[t] / total_inv)
-                        max_affordable = cash / (1.0 + cost_per_side)
-                        alloc = min(alloc, max_affordable)
+                        alloc = min(alloc, cash / (1.0 + cost_per_side))
                         shares = int(alloc // fill)
                         if shares <= 0:
                             continue
@@ -339,4 +337,161 @@ def run_backtest(
                         fill = float(opens.iloc[i][t])
                         if pd.isna(fill) or fill <= 0:
                             continue
-                        alloc = min(slot_alloc,
+                        alloc = min(slot_alloc, cash / (1.0 + cost_per_side))
+                        shares = int(alloc // fill)
+                        if shares <= 0:
+                            continue
+                        notional = shares * fill
+                        cost = notional * cost_per_side
+                        cash -= notional + cost
+                        total_costs += cost
+                        atr = float(ind["atr_14"].iloc[sig_idx][t])
+                        stop_px = fill - 3.0 * atr if pd.notna(atr) else fill * 0.90
+                        positions[t] = Position(t, "B", shares, fill, i, stop_px)
+
+        # 5. Intraday Catastrophe / Trailing Stop Check
+        for t in list(positions.keys()):
+            pos = positions[t]
+            day_low = float(lows.iloc[i][t])
+            day_open = float(opens.iloc[i][t])
+            if pd.notna(day_low) and day_low <= pos.stop_price:
+                fill = min(day_open, pos.stop_price)
+                proceeds = pos.shares * fill
+                cost = proceeds * cost_per_side
+                cash += proceeds - cost
+                total_costs += cost
+                trades.append({
+                    "entry_date": dates[pos.entry_idx], "exit_date": dt, "ticker": t,
+                    "sleeve": pos.sleeve, "shares": pos.shares, "entry": pos.entry_price,
+                    "exit": fill,
+                    "pnl": (fill - pos.entry_price) * pos.shares - cost - (pos.entry_price * pos.shares * cost_per_side),
+                    "reason": "STOP_LOSS",
+                })
+                del positions[t]
+            elif pos.sleeve == "A":
+                day_close = float(closes.iloc[i][t])
+                atr = float(ind["atr_14"].iloc[i][t])
+                if pd.notna(day_close) and pd.notna(atr):
+                    pos.stop_price = max(pos.stop_price, day_close - 3.5 * atr)
+
+        # 6. End-of-Day Mark-to-Market
+        eod_pos_val = sum(
+            pos.shares * float(closes.iloc[i][t])
+            for t, pos in positions.items()
+            if pd.notna(closes.iloc[i][t])
+        )
+        eod_equity = cash + eod_pos_val
+        daily_ret = (eod_equity / prev_equity) - 1.0 if prev_equity > 0 else 0.0
+        port_rets.append(daily_ret)
+        prev_equity = eod_equity
+
+        equity_curve.append({
+            "date": dt,
+            "equity": eod_equity,
+            "cash": cash,
+            "exposure": eod_pos_val / eod_equity if eod_equity > 0 else 0.0,
+            "vol_scale": vol_scale,
+            "n_sleeve_a": sum(1 for p in positions.values() if p.sleeve == "A"),
+            "n_sleeve_b": sum(1 for p in positions.values() if p.sleeve == "B"),
+        })
+
+    return pd.DataFrame(equity_curve).set_index("date"), pd.DataFrame(trades), total_costs
+
+
+def calc_metrics(eq: pd.Series) -> Dict[str, float]:
+    rets = eq.pct_change().dropna()
+    if len(rets) < 2:
+        return {"cagr": 0.0, "sharpe": 0.0, "max_dd": 0.0, "calmar": 0.0, "vol": 0.0, "total_ret": 0.0}
+    total_ret = eq.iloc[-1] / eq.iloc[0] - 1.0
+    n_years = len(rets) / 252.0
+    cagr = (1.0 + total_ret) ** (1.0 / n_years) - 1.0 if n_years > 0 else 0.0
+    vol = rets.std() * np.sqrt(252)
+    sharpe = (rets.mean() * 252) / vol if vol > 1e-9 else 0.0
+    dd = eq / eq.cummax() - 1.0
+    max_dd = dd.min()
+    calmar = cagr / abs(max_dd) if abs(max_dd) > 1e-9 else 0.0
+    return {
+        "total_ret": total_ret * 100,
+        "cagr": cagr * 100,
+        "vol": vol * 100,
+        "sharpe": sharpe,
+        "max_dd": max_dd * 100,
+        "calmar": calmar,
+    }
+
+
+def print_block(title: str, m: Dict[str, float]) -> None:
+    print(
+        f"  {title:<28} | Return: {m['total_ret']:7.2f}% | CAGR: {m['cagr']:6.2f}% | "
+        f"Vol: {m['vol']:5.2f}% | Sharpe: {m['sharpe']:5.2f} | MaxDD: {m['max_dd']:7.2f}% | Calmar: {m['calmar']:5.2f}"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--years", type=int, default=5)
+    parser.add_argument("--capital", type=float, default=500000.0)
+    parser.add_argument("--target-vol", type=float, default=0.14)
+    parser.add_argument("--cost-bps", type=float, default=22.0, help="Per-side all-in cost in bps (STT+fees+slippage)")
+    args = parser.parse_args()
+
+    fields, bench_close = download_market_data(args.years)
+    ind = compute_indicators(fields, bench_close)
+    start_idx = 210  # Warmup for 200-DMA
+    cost_rate = args.cost_bps / 10000.0
+
+    # 1. Full Dual-Sleeve + Vol-Targeted Engine
+    eq_full, trades_full, costs_full = run_backtest(
+        fields, ind, start_idx, args.capital, cost_rate,
+        enable_sleeve_b=True, enable_vol_target=True, target_vol=args.target_vol,
+    )
+
+    # 2. Pure Momentum Baseline (No Sleeve B, No Vol Targeting)
+    eq_base, _, _ = run_backtest(
+        fields, ind, start_idx, args.capital, cost_rate,
+        enable_sleeve_b=False, enable_vol_target=False,
+    )
+
+    bench_slice = bench_close.loc[eq_full.index]
+    split = int(len(eq_full) * 0.60)
+    split_date = eq_full.index[split].strftime("%Y-%m-%d")
+
+    print("\n" + "=" * 112)
+    print(f"DUAL-SLEEVE VOLATILITY-TARGETED ENGINE | {eq_full.index[0].strftime('%Y-%m-%d')} to {eq_full.index[-1].strftime('%Y-%m-%d')}")
+    print(f"Capital: INR {args.capital:,.0f} | Target Vol: {args.target_vol*100:.0f}% | All-in Friction: {args.cost_bps:.0f} bps/side")
+    print("=" * 112)
+
+    print("\n[FULL PERIOD]")
+    print_block("Dual-Sleeve + Vol Target", calc_metrics(eq_full["equity"]))
+    print_block("Pure Momentum Baseline", calc_metrics(eq_base["equity"]))
+    print_block("Nifty 50 (^NSEI)", calc_metrics(bench_slice))
+
+    print(f"\n[IN-SAMPLE: Start -> {split_date}]")
+    print_block("Dual-Sleeve + Vol Target", calc_metrics(eq_full["equity"].iloc[:split]))
+    print_block("Nifty 50 (^NSEI)", calc_metrics(bench_slice.iloc[:split]))
+
+    print(f"\n[OUT-OF-SAMPLE: {split_date} -> End]")
+    print_block("Dual-Sleeve + Vol Target", calc_metrics(eq_full["equity"].iloc[split:]))
+    print_block("Nifty 50 (^NSEI)", calc_metrics(bench_slice.iloc[split:]))
+
+    print("\n[EXECUTION & SLEEVE DIAGNOSTICS — DUAL-SLEEVE ENGINE]")
+    print(f"  Final Equity: INR {eq_full['equity'].iloc[-1]:,.0f} | Total Friction Paid: INR {costs_full:,.0f}")
+    print(f"  Avg Gross Exposure: {eq_full['exposure'].mean()*100:.1f}% | Avg Vol-Target Scale: {eq_full['vol_scale'].mean()*100:.1f}%")
+    if not trades_full.empty:
+        for slv in ["A", "B"]:
+            sub = trades_full[trades_full["sleeve"] == slv]
+            if not sub.empty:
+                wr = (sub["pnl"] > 0).mean() * 100
+                pf = sub.loc[sub["pnl"] > 0, "pnl"].sum() / max(1e-9, abs(sub.loc[sub["pnl"] <= 0, "pnl"].sum()))
+                print(
+                    f"  Sleeve {slv}: {len(sub):3d} closed trades | Win Rate: {wr:5.1f}% | "
+                    f"Profit Factor: {pf:4.2f} | Net PnL: INR {sub['pnl'].sum():,.0f}"
+                )
+
+    eq_full.to_csv("dual_sleeve_equity.csv")
+    trades_full.to_csv("dual_sleeve_trades.csv", index=False)
+    print("\nSaved dual_sleeve_equity.csv and dual_sleeve_trades.csv.")
+
+
+if __name__ == "__main__":
+    main()
