@@ -1,21 +1,17 @@
-import os
 import time
 import json
 import urllib.request
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
-import pyotp
-from SmartApi import SmartConnect
+import yfinance as yf
 
 # ==============================================================================
-# 1. CONFIGURATION (AUTO NSE F&O UNIVERSE — 3-YEAR CNC SWING BENCHMARK v2)
+# 1. CONFIGURATION (FULL AUTO NSE F&O UNIVERSE — 3-YEAR CNC SWING BENCHMARK v2)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 EVAL_YEARS = 3
-FETCH_DAYS = 1460           # ~4 calendar yrs (1 yr warmup for 200 DMA + 3 yrs eval)
-MAX_SCAN_STOCKS = 90      # Auto-discovered liquid NSE F&O stocks (~3.5 min fetch)
-SLEEP_SEC = 0.6
+FETCH_YEARS = 4             # 1 yr warmup for 200 DMA + 3 yrs eval
 
 START_CAPITAL = 50000.0
 MAX_SLOTS = 2               # Max 2 concurrent CNC positions (~₹25k each, 1x cash)
@@ -23,54 +19,32 @@ HOLD_RANK_BUFFER = 6        # Keep existing momentum holding if still inside Top
 CATASTROPHE_SL_PCT = 0.12   # -12% hard stop on momentum rotation positions
 SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
 DP_CHARGE_PER_SELL = 23.60  # Angel One CDSL DP charge: ₹20 + 18% GST per sell
-SPLIT_GAP_THRESHOLD = 0.30  # Guard against unadjusted >30% overnight split/bonus gaps
 
 
 # ==============================================================================
-# 2. SMARTAPI AUTH, AUTO-F&O UNIVERSE & SINGLE-CALL DAILY FETCHER
+# 2. AUTO NSE F&O UNIVERSE + BATCH YFINANCE DAILY FETCHER (ZERO RATE LIMITS)
 # ==============================================================================
-def get_angel_session() -> SmartConnect:
-    api_key = (os.environ.get("ANGEL_HIST_API_KEY") or os.environ.get("ANGEL_API_KEY") or "").strip()
-    client_code = os.environ["ANGEL_CLIENT_CODE"].strip()
-    pin = os.environ["ANGEL_PIN"].strip()
-    totp_secret = os.environ["ANGEL_TOTP_SECRET"].strip().replace(" ", "")
-
-    if not api_key:
-        raise RuntimeError("Missing ANGEL_HIST_API_KEY / ANGEL_API_KEY secret.")
-
-    for attempt in range(4):
-        try:
-            smart_api = SmartConnect(api_key=api_key)
-            totp = pyotp.TOTP(totp_secret).now()
-            data = smart_api.generateSession(client_code, pin, totp)
-            if data and data.get("status"):
-                print(f"SmartAPI login successful for {client_code}.")
-                return smart_api
-            print(f"Login attempt {attempt + 1} failed: {data}. Retrying in 5s...")
-        except Exception as e:
-            print(f"Login exception on attempt {attempt + 1}: {e}")
-        time.sleep(5)
-    raise RuntimeError("Angel One Login Failed after 4 attempts.")
-
-
-def load_token_map() -> pd.DataFrame:
+def load_nse_fno_symbols() -> list:
     urls = [
         "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
         "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
     ]
+    scrip_df = None
     for url in urls:
         for attempt in range(3):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=60) as response:
-                    return pd.DataFrame(json.loads(response.read().decode()))
+                    scrip_df = pd.DataFrame(json.loads(response.read().decode()))
+                break
             except Exception as e:
                 print(f"ScripMaster fetch failed ({url}, try {attempt + 1}): {e}")
-                time.sleep(3)
-    raise RuntimeError("Failed to download OpenAPIScripMaster.json")
+                time.sleep(2)
+        if scrip_df is not None:
+            break
+    if scrip_df is None:
+        raise RuntimeError("Failed to download OpenAPIScripMaster.json")
 
-
-def build_nse_fno_universe(scrip_df: pd.DataFrame, max_stocks: int = MAX_SCAN_STOCKS) -> list:
     nfo_futs = scrip_df[
         (scrip_df["exch_seg"] == "NFO") & (scrip_df["instrumenttype"] == "FUTSTK")
     ]
@@ -79,48 +53,72 @@ def build_nse_fno_universe(scrip_df: pd.DataFrame, max_stocks: int = MAX_SCAN_ST
     nse_eq = scrip_df[
         (scrip_df["exch_seg"] == "NSE") & (scrip_df["symbol"].astype(str).str.endswith("-EQ"))
     ]
-    eq_token_map = dict(zip(nse_eq["symbol"].astype(str), nse_eq["token"].astype(str)))
+    valid_eq = set(nse_eq["symbol"].astype(str))
 
-    universe = []
-    for sym in fno_names:
-        if sym in ("IDEA",):
-            continue
-        tok = eq_token_map.get(f"{sym}-EQ")
-        if tok:
-            universe.append({"symbol": sym, "token": tok})
-    print(f"Auto-discovered {len(universe)} NSE F&O cash equities (scanning up to {max_stocks}).")
-    return universe[:max_stocks]
+    symbols = [s for s in fno_names if s != "IDEA" and f"{s}-EQ" in valid_eq]
+    print(f"Auto-discovered {len(symbols)} active NSE F&O cash equities (Full A-Z).")
+    return symbols
 
 
-def fetch_daily_candles(smart_api: SmartConnect, exchange: str, token: str, label: str) -> pd.DataFrame:
-    now_ist = datetime.now(IST)
-    from_dt = now_ist - timedelta(days=FETCH_DAYS)
-    params = {
-        "exchange": exchange,
-        "symboltoken": str(token),
-        "interval": "ONE_DAY",
-        "fromdate": from_dt.strftime("%Y-%m-%d 09:15"),
-        "todate": now_ist.strftime("%Y-%m-%d 15:30"),
-    }
-    for attempt in range(4):
+def fetch_batch_daily_yfinance(symbols: list) -> dict:
+    start_dt = (datetime.now(IST) - timedelta(days=365 * FETCH_YEARS + 30)).strftime("%Y-%m-%d")
+    stock_dfs = {}
+    batch_size = 45
+
+    for i in range(0, len(symbols), batch_size):
+        batch = symbols[i : i + batch_size]
+        yf_tickers = [f"{s}.NS" for s in batch]
         try:
-            time.sleep(SLEEP_SEC + attempt * 1.4)
-            res = smart_api.getCandleData(params)
-            if res and res.get("status") and res.get("data"):
-                df = pd.DataFrame(
-                    res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"]
-                )
-                df["Date"] = pd.to_datetime(df["Timestamp"]).dt.strftime("%Y-%m-%d")
-                for col in ("Open", "High", "Low", "Close", "Volume"):
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
-                return df
-            elif res and res.get("errorCode") in ("AB1004", "AB2001", "AB1021"):
-                time.sleep(3.5 + attempt * 1.8)
+            raw = yf.download(
+                yf_tickers,
+                start=start_dt,
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                threads=True,
+                progress=False,
+            )
         except Exception as e:
-            print(f"[Warn] {label} daily fetch try {attempt + 1}: {e}")
-            time.sleep(2.0)
-    return pd.DataFrame()
+            print(f"[Warn] Batch {i}-{i+len(batch)} download error: {e}")
+            continue
+
+        if raw.empty:
+            continue
+
+        for sym, y_t in zip(batch, yf_tickers):
+            try:
+                sub = raw[y_t].copy() if isinstance(raw.columns, pd.MultiIndex) else raw.copy()
+                sub = sub[["Open", "High", "Low", "Close", "Volume"]].dropna()
+                if len(sub) < 250:
+                    continue
+                sub = sub.reset_index()
+                date_col = sub.columns[0]
+                sub["Date"] = pd.to_datetime(sub[date_col]).dt.strftime("%Y-%m-%d")
+                sub = sub[["Date", "Open", "High", "Low", "Close", "Volume"]]
+                sub = sub.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+                stock_dfs[sym] = add_daily_indicators(sub)
+            except Exception:
+                continue
+
+        print(f"  Batch {min(i + batch_size, len(symbols))}/{len(symbols)} done | Valid loaded: {len(stock_dfs)}")
+        time.sleep(0.5)
+
+    return stock_dfs
+
+
+def fetch_nifty_daily() -> pd.DataFrame:
+    start_dt = (datetime.now(IST) - timedelta(days=365 * FETCH_YEARS + 30)).strftime("%Y-%m-%d")
+    raw = yf.download("^NSEI", start=start_dt, interval="1d", auto_adjust=True, progress=False)
+    if raw.empty:
+        raise RuntimeError("Failed to fetch Nifty 50 (^NSEI) daily data.")
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw = raw[["Open", "High", "Low", "Close", "Volume"]].dropna().reset_index()
+    date_col = raw.columns[0]
+    raw["Date"] = pd.to_datetime(raw[date_col]).dt.strftime("%Y-%m-%d")
+    raw = raw[["Date", "Open", "High", "Low", "Close", "Volume"]]
+    raw = raw.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+    return add_daily_indicators(raw)
 
 
 # ==============================================================================
@@ -134,17 +132,16 @@ def calc_cnc_net_pnl(entry_price: float, exit_price: float, qty: int) -> float:
     turnover = buy_val + sell_val
     gross = sell_val - buy_val
 
-    # Angel One CNC Delivery Brokerage: lower of ₹20 or 0.1% per executed order (min ₹5)
     b_buy = max(5.0, min(20.0, buy_val * 0.001))
     b_sell = max(5.0, min(20.0, sell_val * 0.001))
     brokerage = b_buy + b_sell
 
-    stt = 0.001 * turnover                # 0.10% on both buy and sell
-    exch_txn = 0.0000307 * turnover       # NSE equity txn
-    sebi = 0.000001 * turnover            # ₹10/Cr
-    stamp = 0.00015 * buy_val             # 0.015% delivery stamp duty on buy
+    stt = 0.001 * turnover
+    exch_txn = 0.0000307 * turnover
+    sebi = 0.000001 * turnover
+    stamp = 0.00015 * buy_val
     gst = 0.18 * (brokerage + exch_txn + sebi)
-    dp_fee = DP_CHARGE_PER_SELL           # ₹20 + 18% GST = ₹23.60 per sell
+    dp_fee = DP_CHARGE_PER_SELL
     slippage = turnover * SLIPPAGE_PER_SIDE
 
     total_cost = brokerage + stt + exch_txn + sebi + stamp + gst + dp_fee + slippage
@@ -152,15 +149,11 @@ def calc_cnc_net_pnl(entry_price: float, exit_price: float, qty: int) -> float:
 
 
 # ==============================================================================
-# 4. INDICATORS & CORPORATE-ACTION SPLIT GUARD
+# 4. DAILY INDICATORS
 # ==============================================================================
 def add_daily_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     prev_c = df["Close"].shift(1)
-
-    overnight_gap = (df["Open"] - prev_c).abs() / prev_c
-    df["Split_Flag"] = overnight_gap > SPLIT_GAP_THRESHOLD
-    df["Recent_Split_126d"] = df["Split_Flag"].rolling(126, min_periods=1).max().astype(bool)
 
     df["SMA20"] = df["Close"].rolling(20).mean()
     df["SMA50"] = df["Close"].rolling(50).mean()
@@ -200,7 +193,6 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
     equity_curve = {}
 
     for date in all_dates:
-        # 1. Execute Pending Buy-Stop Orders from Yesterday's NR7 Close
         if pending_orders:
             for order in pending_orders:
                 if len(open_positions) >= MAX_SLOTS:
@@ -209,7 +201,7 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
                 if sym in open_positions or date not in stock_dfs[sym].index:
                     continue
                 row = stock_dfs[sym].loc[date]
-                if bool(row["Split_Flag"]) or np.isnan(row["ATR14"]) or row["ATR14"] <= 0:
+                if np.isnan(row["ATR14"]) or row["ATR14"] <= 0:
                     continue
 
                 o, h = float(row["Open"]), float(row["High"])
@@ -248,19 +240,13 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
                 }
             pending_orders = []
 
-        # 2. Manage Open Positions (BE Shield + 2.5x ATR Chandelier Trail, No 3R Cap)
         to_close = []
         for sym, pos in open_positions.items():
             if date not in stock_dfs[sym].index:
                 continue
             row = stock_dfs[sym].loc[date]
-            o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+            o, l, c = float(row["Open"]), float(row["Low"]), float(row["Close"])
             atr = float(row["ATR14"])
-
-            if bool(row["Split_Flag"]):
-                cash += pos["Qty"] * pos["Entry_Price"]
-                to_close.append((sym, None, "VOID_SPLIT"))
-                continue
 
             pos["Days_Held"] += 1
 
@@ -282,8 +268,6 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
 
         for sym, exit_p, reason in to_close:
             pos = open_positions.pop(sym)
-            if reason == "VOID_SPLIT":
-                continue
             net_pnl = calc_cnc_net_pnl(pos["Entry_Price"], exit_p, pos["Qty"])
             cash += (pos["Qty"] * pos["Entry_Price"]) + net_pnl
             trades.append({
@@ -301,14 +285,12 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
                 "Exit_Reason": reason,
             })
 
-        # 3. Mark-to-Market Equity
         mtm_val = cash + sum(
             pos["Qty"] * (float(stock_dfs[sym].loc[date, "Close"]) if date in stock_dfs[sym].index else pos["Entry_Price"])
             for sym, pos in open_positions.items()
         )
         equity_curve[date] = round(mtm_val, 2)
 
-        # 4. EOD Scan for Tomorrow's NR7 + RS Leaders
         if len(open_positions) >= MAX_SLOTS or date not in nifty_df.index:
             continue
         n_row = nifty_df.loc[date]
@@ -321,8 +303,6 @@ def run_nr7_rs_trail(stock_dfs: dict, nifty_df: pd.DataFrame, eval_start: str) -
                 continue
             r = df.loc[date]
             if any(np.isnan(r[k]) for k in ("SMA50", "SMA200", "ATR14", "ROC60", "High60")):
-                continue
-            if bool(r["Recent_Split_126d"]):
                 continue
             c, h, l = float(r["Close"]), float(r["High"]), float(r["Low"])
             if (
@@ -368,19 +348,15 @@ def run_momentum_rotation(
         if cadence == "weekly":
             iso = dt.isocalendar()
             return f"{iso[0]}-W{iso[1]:02d}"
-        return d_str[:7]  # monthly YYYY-MM
+        return d_str[:7]
 
     for idx, date in enumerate(all_dates):
-        # 1. Execute Scheduled Rebalance Sells at Today's Open
         if pending_sells:
             for sym, reason in pending_sells:
                 if sym not in open_positions or date not in stock_dfs[sym].index:
                     continue
                 row = stock_dfs[sym].loc[date]
                 pos = open_positions.pop(sym)
-                if bool(row["Split_Flag"]):
-                    cash += pos["Qty"] * pos["Entry_Price"]
-                    continue
                 exit_p = float(row["Open"])
                 net_pnl = calc_cnc_net_pnl(pos["Entry_Price"], exit_p, pos["Qty"])
                 cash += (pos["Qty"] * pos["Entry_Price"]) + net_pnl
@@ -400,17 +376,13 @@ def run_momentum_rotation(
                 })
             pending_sells = []
 
-        # 2. Execute Scheduled Rebalance Buys at Today's Open
         if pending_buys:
             for sym in pending_buys:
                 if len(open_positions) >= MAX_SLOTS:
                     break
                 if sym in open_positions or date not in stock_dfs[sym].index:
                     continue
-                row = stock_dfs[sym].loc[date]
-                if bool(row["Split_Flag"]):
-                    continue
-                entry_price = float(row["Open"])
+                entry_price = float(stock_dfs[sym].loc[date, "Open"])
                 if entry_price <= 0:
                     continue
 
@@ -436,25 +408,18 @@ def run_momentum_rotation(
                 }
             pending_buys = []
 
-        # 3. Daily Catastrophe Stop-Loss & Split Guard
         to_close = []
         for sym, pos in open_positions.items():
             if date not in stock_dfs[sym].index:
                 continue
             row = stock_dfs[sym].loc[date]
             o, l = float(row["Open"]), float(row["Low"])
-            if bool(row["Split_Flag"]):
-                cash += pos["Qty"] * pos["Entry_Price"]
-                to_close.append((sym, None, "VOID_SPLIT"))
-                continue
             pos["Days_Held"] += 1
             if l <= pos["Stop_Loss"]:
                 to_close.append((sym, min(o, pos["Stop_Loss"]), f"Hard Stop (-{int(CATASTROPHE_SL_PCT*100)}%)"))
 
         for sym, exit_p, reason in to_close:
             pos = open_positions.pop(sym)
-            if reason == "VOID_SPLIT":
-                continue
             net_pnl = calc_cnc_net_pnl(pos["Entry_Price"], exit_p, pos["Qty"])
             cash += (pos["Qty"] * pos["Entry_Price"]) + net_pnl
             trades.append({
@@ -472,14 +437,12 @@ def run_momentum_rotation(
                 "Exit_Reason": reason,
             })
 
-        # 4. Mark-to-Market Equity
         mtm_val = cash + sum(
             pos["Qty"] * (float(stock_dfs[sym].loc[date, "Close"]) if date in stock_dfs[sym].index else pos["Entry_Price"])
             for sym, pos in open_positions.items()
         )
         equity_curve[date] = round(mtm_val, 2)
 
-        # 5. Check if Tomorrow Starts a New Rebalance Period (Signal at Today's Close -> Execute Tomorrow Open)
         if idx + 1 >= len(all_dates):
             continue
         is_rebal_signal_day = period_key(all_dates[idx + 1]) != period_key(date)
@@ -501,8 +464,6 @@ def run_momentum_rotation(
             r = df.loc[date]
             if any(np.isnan(r[k]) for k in ("SMA50", "SMA200", "ROC60", "ROC120", "Mom_Score")):
                 continue
-            if bool(r["Recent_Split_126d"]):
-                continue
             c = float(r["Close"])
             if c >= 100.0 and c > float(r["SMA200"]) and c > float(r["SMA50"]) and float(r["ROC60"]) > 0 and float(r["ROC120"]) > 0:
                 ranked.append((sym, float(r["Mom_Score"])))
@@ -510,7 +471,6 @@ def run_momentum_rotation(
         ranked.sort(key=lambda x: x[1], reverse=True)
         top_buffer_syms = {sym for sym, _ in ranked[:HOLD_RANK_BUFFER]}
 
-        # Sell any existing holding that fell out of the Top 6 buffer
         for sym in list(open_positions.keys()):
             if sym not in top_buffer_syms:
                 pending_sells.append((sym, f"Rank Drop (>Top {HOLD_RANK_BUFFER})"))
@@ -561,33 +521,15 @@ def summarize_strategy(name: str, tdf: pd.DataFrame, eq: pd.Series) -> dict:
 
 
 def main():
-    smart_api = get_angel_session()
-    scrip_df = load_token_map()
-
-    nifty_raw = fetch_daily_candles(smart_api, "NSE", "99926000", "Nifty 50")
-    if nifty_raw.empty:
-        bees = scrip_df[(scrip_df["exch_seg"] == "NSE") & (scrip_df["symbol"] == "NIFTYBEES-EQ")]
-        if not bees.empty:
-            nifty_raw = fetch_daily_candles(smart_api, "NSE", bees.iloc[0]["token"], "NIFTYBEES")
-    if nifty_raw.empty:
-        raise RuntimeError("Failed to fetch Nifty 50 daily data.")
-
-    nifty_df = add_daily_indicators(nifty_raw)
+    nifty_df = fetch_nifty_daily()
     eval_start = (datetime.now(IST) - timedelta(days=365 * EVAL_YEARS)).strftime("%Y-%m-%d")
     nifty_eval = nifty_df[nifty_df.index >= eval_start]
     n_tot_ret = (float(nifty_eval["Close"].iloc[-1]) / float(nifty_eval["Close"].iloc[0]) - 1.0) * 100.0
     n_cagr = ((1.0 + n_tot_ret / 100.0) ** (1.0 / EVAL_YEARS) - 1.0) * 100.0
     n_dd = float(((nifty_eval["Close"] - nifty_eval["Close"].cummax()) / nifty_eval["Close"].cummax()).min() * 100.0)
 
-    universe = build_nse_fno_universe(scrip_df, max_stocks=MAX_SCAN_STOCKS)
-    stock_dfs = {}
-    for idx, item in enumerate(universe, start=1):
-        sym, tok = item["symbol"], item["token"]
-        raw = fetch_daily_candles(smart_api, "NSE", tok, sym)
-        if len(raw) >= 250:
-            stock_dfs[sym] = add_daily_indicators(raw)
-        if idx % 25 == 0 or idx == len(universe):
-            print(f"  Loaded {len(stock_dfs)}/{idx} valid daily histories...")
+    symbols = load_nse_fno_symbols()
+    stock_dfs = fetch_batch_daily_yfinance(symbols)
 
     runs = [
         ("NR7_RS_Trail", run_nr7_rs_trail(stock_dfs, nifty_df, eval_start)),
@@ -612,7 +554,7 @@ def main():
             yr["Avg_Days"] = yr["Avg_Days"].round(1)
             print(yr.to_string())
 
-    print("\n================ 3-YEAR SWING v2 BENCHMARK (AUTO NSE F&O POOL) ================")
+    print("\n================ 3-YEAR SWING v2 BENCHMARK (FULL A-Z NSE F&O POOL) ================")
     print(f"Universe: {len(stock_dfs)} NSE F&O Stocks | Window: {eval_start} to {nifty_eval.index[-1]}")
     print("Costs: Angel One CNC Brokerage (min ₹5 / 0.1% / max ₹20) + 0.1% STT + ₹23.60 DP + 0.10% Slippage")
     print(f"Benchmark — Nifty 50 Buy & Hold: Total {n_tot_ret:+.1f}% | CAGR {n_cagr:+.1f}% | MaxDD {n_dd:.1f}%\n")
