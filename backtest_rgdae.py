@@ -61,7 +61,7 @@ def get_env_any(*keys):
 
 def connect_angel():
     api_key = get_env_any("ANGEL_HIST_API_KEY", "ANGEL_API_KEY")
-    client_id = get_env_any("ANGEL_CLIENT_ID")
+    client_id = get_env_any("ANGEL_CLIENT_CODE", "ANGEL_CLIENT_ID")
     password = get_env_any("ANGEL_PASSWORD", "ANGEL_PIN")
     totp_secret = get_env_any("ANGEL_TOTP_SECRET")
 
@@ -309,7 +309,6 @@ class PendingOrder:
 
 
 def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
-    # Index lookups by (date, timestamp) for O(1) chronological stepping
     idx_lookup = index_df.set_index("timestamp").to_dict("index")
     sym_lookups = {
         sym: df.set_index("timestamp").to_dict("index") for sym, df in stock_dfs.items()
@@ -338,7 +337,6 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
             gap = row["gap_pct"]
             if pd.isna(rvol) or pd.isna(gap):
                 continue
-            # Filter out dead stocks and extreme exhausted gaps
             if rvol >= 1.25 and gap <= 4.5:
                 candidates.append((sym, rvol))
 
@@ -389,7 +387,6 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                 exit_reason = None
                 exit_price = None
 
-                # Update favorable excursion
                 if pos.side == 1:
                     pos.best_price = max(pos.best_price, bar["high"])
                 else:
@@ -400,7 +397,7 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                     exit_reason = "EOD_FLATTEN"
                     exit_price = bar["close"]
 
-                # 2. Check Stop-Loss (conservative: always check stop before target)
+                # 2. Check Stop-Loss (conservative: stop evaluated before target)
                 elif pos.side == 1 and bar["low"] <= pos.stop_price:
                     exit_reason = "STOP_LOSS" if not pos.partial_done else "TRAIL_STOP"
                     exit_price = min(bar["open"], pos.stop_price)
@@ -422,7 +419,6 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                             pos.realized_pnl += gross - fee
                             pos.qty_open -= part_qty
                             pos.partial_done = True
-                            # Move stop to cost-covered breakeven (+0.15%)
                             pos.stop_price = pos.entry_price * (1.0 + pos.side * 0.0015)
                     if pos.partial_done:
                         trail = pos.best_price - pos.side * (1.8 * bar["atr"])
@@ -504,16 +500,26 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                 for sym in list(pending_orders.keys()):
                     po = pending_orders[sym]
                     bar = sym_lookups[sym].get(ts)
-                    if bar is None or sym in open_positions or len(open_positions) >= MAX_CONCURRENT_POS:
+                    if (
+                        bar is None
+                        or sym in open_positions
+                        or len(open_positions) >= MAX_CONCURRENT_POS
+                    ):
                         del pending_orders[sym]
                         continue
 
-                    filled = (po.side == 1 and bar["low"] <= po.limit_price <= bar["high"]) or (
-                        po.side == -1 and bar["low"] <= po.limit_price <= bar["high"]
-                    )
-                    if filled:
-                        fill_px = po.limit_price
-                        stop_dist = abs(fill_px - po.stop_price)
+                    fill_px = None
+                    if po.side == 1 and bar["low"] <= po.limit_price:
+                        fill_px = min(bar["open"], po.limit_price)
+                    elif po.side == -1 and bar["high"] >= po.limit_price:
+                        fill_px = max(bar["open"], po.limit_price)
+
+                    if fill_px is not None:
+                        stop_dist = (
+                            (fill_px - po.stop_price)
+                            if po.side == 1
+                            else (po.stop_price - fill_px)
+                        )
                         if stop_dist > 0:
                             risk_amt = equity * (risk_pct / 100.0)
                             qty = int(risk_amt / stop_dist)
