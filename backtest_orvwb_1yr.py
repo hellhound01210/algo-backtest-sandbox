@@ -9,12 +9,13 @@ import pyotp
 from SmartApi import SmartConnect
 
 # ==============================================================================
-# 1. CONFIGURATION & UNIVERSES (ORVWB v6.2 — LEADING SCANNER + NIFTY REGIME)
+# 1. CONFIGURATION & 30-STOCK UNIVERSE (ORVWB v6.3 — RELAXED STRESS TEST)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "365"))
 UNIVERSE_MODE = os.getenv("UNIVERSE_MODE", "all")  # all | watchlist_only | oos_only
-CHUNK_DAYS = 90  # Safely under Angel One's 100-day FIVE_MINUTE cap
+CHUNK_DAYS = 90
+SLEEP_SEC = 1.6  # Keeps 121 calls safely under SmartAPI's 40 req/min cap
 
 MIN_SHARE_PRICE = 100.0
 CAPITAL_PER_TRADE = 100000.0
@@ -22,26 +23,28 @@ LIVE_START_CAPITAL_1X = 50000.0
 MAX_DAILY_TRADES_CAP = 1
 SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
 
-# v6.2 Leading Scanner & Regime Parameters
-USE_NIFTY_REGIME_GATE = True   # Require Nifty 50 Prev-Day Close vs Daily EMA20 alignment
-USE_STOCK_EMA20_GATE = True    # Require Stock Prev-Day Close vs Daily EMA20 alignment
-MIN_RVOL_0930 = 1.50           # Opening 15m volume >= 1.5x its 20-day average
-MIN_ADR14_PCT = 2.00           # Prior 14-day Average Daily Range >= 2.0%
-MIN_OR_ATR_MULT = 0.80         # Skip compressed/dead opening ranges
-MAX_OR_ATR_MULT = 3.40         # Skip overextended opening ranges
+# v6.3 Relaxed Filters (Keep Nifty EMA20 + RVOL >= 1.25; Drop Stock EMA20 & OR floor)
+USE_NIFTY_REGIME_GATE = True
+USE_STOCK_EMA20_GATE = False
+MIN_RVOL_0930 = 1.25
+MIN_ADR14_PCT = 1.50
+MIN_OR_ATR_MULT = 0.00
+MAX_OR_ATR_MULT = 3.40
 
+# Group A: 9 Active Watchlist Stocks (NSE -EQ for clean 5m volume/RVOL)
 GROUP_A_WATCHLIST = [
     {"symbol": "POLICYBZR", "exchange": "NSE", "token": None},
     {"symbol": "MCX", "exchange": "NSE", "token": None},
     {"symbol": "JINDALSTEL", "exchange": "NSE", "token": None},
-    {"symbol": "VEDL", "exchange": "BSE", "token": None},
+    {"symbol": "VEDL", "exchange": "NSE", "token": None},
     {"symbol": "LAURUSLABS", "exchange": "NSE", "token": None},
     {"symbol": "SHRIRAMFIN", "exchange": "NSE", "token": None},
-    {"symbol": "HDFCAMC", "exchange": "BSE", "token": None},
+    {"symbol": "HDFCAMC", "exchange": "NSE", "token": None},
     {"symbol": "CDSL", "exchange": "NSE", "token": None},
     {"symbol": "BAJFINANCE", "exchange": "NSE", "token": None},
 ]
 
+# Group B: 21 Out-of-Sample Liquid NSE F&O Stocks (Zero Selection Bias)
 GROUP_B_OOS = [
     {"symbol": "TRENT", "exchange": "NSE", "token": None},
     {"symbol": "BEL", "exchange": "NSE", "token": None},
@@ -49,6 +52,21 @@ GROUP_B_OOS = [
     {"symbol": "SBIN", "exchange": "NSE", "token": None},
     {"symbol": "ICICIBANK", "exchange": "NSE", "token": None},
     {"symbol": "RELIANCE", "exchange": "NSE", "token": None},
+    {"symbol": "MARUTI", "exchange": "NSE", "token": None},
+    {"symbol": "M&M", "exchange": "NSE", "token": None},
+    {"symbol": "AXISBANK", "exchange": "NSE", "token": None},
+    {"symbol": "KOTAKBANK", "exchange": "NSE", "token": None},
+    {"symbol": "TATASTEEL", "exchange": "NSE", "token": None},
+    {"symbol": "HINDALCO", "exchange": "NSE", "token": None},
+    {"symbol": "INFY", "exchange": "NSE", "token": None},
+    {"symbol": "TCS", "exchange": "NSE", "token": None},
+    {"symbol": "SUNPHARMA", "exchange": "NSE", "token": None},
+    {"symbol": "CIPLA", "exchange": "NSE", "token": None},
+    {"symbol": "LT", "exchange": "NSE", "token": None},
+    {"symbol": "BHARTIARTL", "exchange": "NSE", "token": None},
+    {"symbol": "DLF", "exchange": "NSE", "token": None},
+    {"symbol": "INDIGO", "exchange": "NSE", "token": None},
+    {"symbol": "BHEL", "exchange": "NSE", "token": None},
 ]
 
 CONVICTION_CAP_MAP = {0: 70000.0, 1: 85000.0, 2: 115000.0, 3: 135000.0}
@@ -126,10 +144,6 @@ def resolve_token(scrip_df: pd.DataFrame, item: dict) -> str:
 
 
 def fetch_nifty_daily_regime(smart_api: SmartConnect, scrip_df: pd.DataFrame, days_back: int) -> dict:
-    """
-    Fetches Nifty 50 ONE_DAY candles (token 99926000, fallback NIFTYBEES-EQ)
-    and returns {date_str: 'BULL' | 'BEAR'} using strictly prior-day Close vs EMA20.
-    """
     now_ist = datetime.now(IST)
     from_dt = now_ist - timedelta(days=days_back + 60)
     candidates = [("Nifty 50", "NSE", "99926000")]
@@ -179,7 +193,7 @@ def fetch_nifty_daily_regime(smart_api: SmartConnect, scrip_df: pd.DataFrame, da
 
     bull_days = sum(1 for v in regime_map.values() if v == "BULL")
     bear_days = sum(1 for v in regime_map.values() if v == "BEAR")
-    print(f"Nifty 50 Daily Regime loaded via {used_label}: {bull_days} BULL days / {bear_days} BEAR days.")
+    print(f"Nifty 50 Daily Regime loaded via {used_label}: {bull_days} BULL / {bear_days} BEAR days.")
     return regime_map
 
 
@@ -207,7 +221,7 @@ def fetch_5m_candles_paginated(
         }
         for attempt in range(4):
             try:
-                time.sleep(1.5 + attempt * 1.2)
+                time.sleep(SLEEP_SEC + attempt * 1.2)
                 res = smart_api.getCandleData(params)
                 if res and res.get("status") and res.get("data"):
                     chunk_df = pd.DataFrame(
@@ -282,7 +296,7 @@ def compute_real_trade_pnl(
 
 
 # ==============================================================================
-# 4. ORVWB v6.2 INDICATORS (09:30 RVOL + 14D ADR% + PRIOR-DAY DAILY EMA20)
+# 4. ORVWB v6.3 INDICATORS & SIGNAL ENGINE
 # ==============================================================================
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
@@ -301,7 +315,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["Cum_Vol"] = df.groupby("Date")["Volume"].cumsum()
     df["VWAP"] = np.where(df["Cum_Vol"] > 0, df["Cum_PV"] / df["Cum_Vol"], hlc3)
 
-    # Strictly prior-day Stock Daily EMA20 & 14-day ADR% (zero lookahead)
     daily_agg = df.groupby("Date").agg(
         Day_High=("High", "max"),
         Day_Low=("Low", "min"),
@@ -314,7 +327,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     day_range_pct = ((daily_agg["Day_High"] - daily_agg["Day_Low"]) / daily_agg["Day_Close"]) * 100.0
     daily_agg["Prev_ADR14_Pct"] = day_range_pct.shift(1).rolling(14, min_periods=5).mean()
 
-    # Live 09:30 RVOL: Today's opening 15m volume / prior 20-day avg opening 15m volume
     or_slice = df.between_time("09:15", "09:25")
     or_vol_daily = or_slice.groupby("Date")["Volume"].sum()
     or_vol_avg20 = or_vol_daily.shift(1).rolling(20, min_periods=5).mean()
@@ -327,13 +339,13 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def simulate_orvwb_v62(
+def simulate_orvwb_v63(
     df: pd.DataFrame, symbol: str, exchange: str, group_label: str, nifty_regime: dict
 ) -> list:
     if df.empty:
         return []
     df = compute_indicators(df)
-    engine_name = "Engine A v6.2 (RVOL+ADR)"
+    engine_name = "Engine A v6.3 (Relaxed)"
     trades = []
 
     for trade_date, day_df in df.groupby("Date"):
@@ -342,19 +354,17 @@ def simulate_orvwb_v62(
             continue
 
         date_str = str(trade_date)
-        prev_c = float(day_df["Prev_Day_Close"].iloc[0])
-        prev_ema = float(day_df["Prev_Day_EMA20"].iloc[0])
         adr14 = float(day_df["Prev_ADR14_Pct"].iloc[0])
         rvol = float(day_df["RVOL_0930"].iloc[0])
 
-        # Leading Scanner Gates (known by 09:30:00 IST)
         if np.isnan(adr14) or adr14 < MIN_ADR14_PCT:
             continue
         if np.isnan(rvol) or rvol < MIN_RVOL_0930:
             continue
 
-        # Stock Daily EMA20 alignment
         if USE_STOCK_EMA20_GATE:
+            prev_c = float(day_df["Prev_Day_Close"].iloc[0])
+            prev_ema = float(day_df["Prev_Day_EMA20"].iloc[0])
             if np.isnan(prev_c) or np.isnan(prev_ema):
                 continue
             stock_long_ok = prev_c > prev_ema
@@ -362,7 +372,6 @@ def simulate_orvwb_v62(
         else:
             stock_long_ok = stock_short_ok = True
 
-        # Nifty 50 Daily EMA20 alignment
         if USE_NIFTY_REGIME_GATE and nifty_regime:
             n_reg = nifty_regime.get(date_str)
             nifty_long_ok = (n_reg != "BEAR")
@@ -460,7 +469,7 @@ def simulate_orvwb_v62(
 
                 bar_range = max(h - l, 0.05)
                 body_pct = abs(c - o) / bar_range
-                or_valid = (MIN_OR_ATR_MULT * atr) <= or_width <= (MAX_OR_ATR_MULT * atr)
+                or_valid = (or_width > MIN_OR_ATR_MULT * atr) and (or_width <= MAX_OR_ATR_MULT * atr)
                 has_vol = v >= (1.10 * avg_vol)
                 strong_body = body_pct >= 0.45
                 bull_top = ((h - c) / bar_range) <= 0.35
@@ -606,7 +615,6 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame) -> pd.DataFrame:
     df["Net_PnL_INR"] = net_adap_list
     df["Net_PnL_50k_1x"] = net_50k_list
 
-    # Leading Tie-Breaker: Date -> Entry_Time -> Conviction Tier -> Highest 09:30 RVOL
     df["_Tier_Priority"] = df["Conviction"].map(TIER_PRIORITY_MAP).fillna(9)
     df["_RVOL_Desc"] = -df["RVOL_0930"].fillna(0.0)
     df = df.sort_values(
@@ -619,7 +627,7 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ==============================================================================
-# 6. REPORTING & MAIN RUNNER
+# 6. REPORTING, GO/NO-GO VERDICT & MAIN RUNNER
 # ==============================================================================
 def calc_metrics(sub_df: pd.DataFrame, pnl_col: str) -> tuple:
     if sub_df.empty:
@@ -635,11 +643,11 @@ def calc_metrics(sub_df: pd.DataFrame, pnl_col: str) -> tuple:
     return n, wr, pf, tot, max_dd
 
 
-def print_block(title: str, df_sized: pd.DataFrame):
+def print_block(title: str, df_sized: pd.DataFrame) -> dict:
     print(f"\n==================== {title} ====================")
     if df_sized.empty:
         print("  No trades generated.")
-        return
+        return {"max1_n": 0, "max1_pf": 0.0, "max1_net": 0.0, "all50_pf": 0.0, "all50_net": 0.0}
 
     n1, wr1, pf1, tot1, dd1 = calc_metrics(df_sized, "Net_PnL_INR")
     n50, wr50, pf50, tot50, dd50 = calc_metrics(df_sized, "Net_PnL_50k_1x")
@@ -652,19 +660,6 @@ def print_block(title: str, df_sized: pd.DataFrame):
     print(f"  All Signals (₹50k 1x)  | Trades: {n50:3d} | WR: {wr50:5.1f}% | PF: {pf50:4.2f} | Net: ₹{tot50:+10,.2f} | MaxDD: ₹{dd50:9,.2f}")
     print(f"  Max 1/d @ ₹50k 1x      | Trades: {nc:3d} | WR: {wrc:5.1f}% | PF: {pfc:4.2f} | Net: ₹{totc:+10,.2f} | MaxDD: ₹{ddc:9,.2f}")
 
-    print("\n  [Per-Stock Breakdown - ₹50k 1x]")
-    per_stock = df_sized.groupby("Ticker").agg(
-        Trades=("Net_PnL_50k_1x", "count"),
-        WinRate=("Net_PnL_50k_1x", lambda s: round((s > 0).mean() * 100, 1)),
-        Net_50k=("Net_PnL_50k_1x", "sum"),
-        Avg_R=("Result_R", "mean"),
-        Avg_RVOL=("RVOL_0930", "mean"),
-    ).sort_values("Net_50k", ascending=False)
-    per_stock["Avg_R"] = per_stock["Avg_R"].round(2)
-    per_stock["Avg_RVOL"] = per_stock["Avg_RVOL"].round(2)
-    per_stock["Net_50k"] = per_stock["Net_50k"].round(2)
-    print(per_stock.to_string())
-
     print("\n  [Monthly Breakdown - Max 1/d @ ₹50k 1x vs All ₹50k]")
     monthly_all = df_sized.groupby("Month").agg(
         All_Trades=("Net_PnL_50k_1x", "count"),
@@ -675,6 +670,8 @@ def print_block(title: str, df_sized: pd.DataFrame):
     monthly_all["All_50k"] = monthly_all["All_50k"].round(2)
     monthly_all["Max1_50k"] = monthly_all["Max1_50k"].round(2)
     print(monthly_all.to_string())
+
+    return {"max1_n": nc, "max1_pf": pfc, "max1_net": totc, "all50_pf": pf50, "all50_net": tot50}
 
 
 def main():
@@ -689,42 +686,56 @@ def main():
         run_items += [(item, "Group_B_OutOfSample") for item in GROUP_B_OOS]
 
     raw_trades = []
-    for item, grp in run_items:
+    for idx, (item, grp) in enumerate(run_items, start=1):
         sym, exch = item["symbol"], item["exchange"]
         t_label = f"{sym}.{exch}"
         token = resolve_token(scrip_df, item)
         if not token:
+            print(f"[{idx}/{len(run_items)}] Skip {t_label}: token not found")
             continue
 
-        print(f"Fetching {LOOKBACK_DAYS}d 5m data for {t_label} (token {token})...")
+        print(f"[{idx}/{len(run_items)}] Fetching {LOOKBACK_DAYS}d 5m data for {t_label} (token {token})...")
         candles = fetch_5m_candles_paginated(smart_api, exch, token, t_label, days_back=LOOKBACK_DAYS)
         if candles.empty:
             continue
 
-        sim_t = simulate_orvwb_v62(candles, sym, exch, grp, nifty_regime)
-        print(f"  -> {len(candles)} bars | {len(sim_t)} v6.2 in-play setups")
+        sim_t = simulate_orvwb_v63(candles, sym, exch, grp, nifty_regime)
+        print(f"  -> {len(candles)} bars | {len(sim_t)} v6.3 setups")
         raw_trades.extend(sim_t)
 
     if not raw_trades:
-        print("No trades generated with current v6.2 filters.")
+        print("No trades generated.")
         return
 
     raw_df = pd.DataFrame(raw_trades)
+    oos_stats = {"max1_pf": 0.0, "max1_net": 0.0, "all50_pf": 0.0}
 
     if (raw_df["Group"] == "Group_A_Watchlist").any():
         grp_a = apply_adaptive_conviction_sizing(raw_df[raw_df["Group"] == "Group_A_Watchlist"])
-        print_block("v6.2 GROUP A: 9 WATCHLIST (RVOL + ADR + NIFTY)", grp_a)
+        print_block("v6.3 GROUP A: 9 WATCHLIST (NIFTY + RVOL>=1.25)", grp_a)
         grp_a.to_csv("ORVWB_v6_1Yr_GroupA_Watchlist.csv", index=False)
 
     if (raw_df["Group"] == "Group_B_OutOfSample").any():
         grp_b = apply_adaptive_conviction_sizing(raw_df[raw_df["Group"] == "Group_B_OutOfSample"])
-        print_block("v6.2 GROUP B: 6 OUT-OF-SAMPLE (RVOL + ADR + NIFTY)", grp_b)
+        oos_stats = print_block("v6.3 GROUP B: 21 OUT-OF-SAMPLE (ZERO SELECTION BIAS)", grp_b)
         grp_b.to_csv("ORVWB_v6_1Yr_GroupB_OOS.csv", index=False)
 
     combined = apply_adaptive_conviction_sizing(raw_df)
-    print_block("v6.2 COMBINED 15-STOCK UNIVERSE (1-YR)", combined)
+    comb_stats = print_block("v6.3 COMBINED 30-STOCK UNIVERSE (1-YR)", combined)
     combined.to_csv("ORVWB_v6_1Yr_Backtest_Ledger.csv", index=False)
-    print("\nSaved v6.2 CSVs: ORVWB_v6_1Yr_*.csv")
+
+    # Final Go / No-Go Verdict
+    pass_freq = comb_stats["max1_n"] >= 80
+    pass_comb = comb_stats["max1_pf"] >= 1.35 and comb_stats["max1_net"] > 0
+    pass_oos = oos_stats["max1_pf"] >= 1.20 and oos_stats["max1_net"] > 0
+
+    print("\n================ FINAL GO / NO-GO VERDICT ================")
+    print(f"  1. Trade Frequency (>=80/yr Max 1/d):  {'PASS' if pass_freq else 'FAIL'} ({comb_stats['max1_n']} trades)")
+    print(f"  2. Combined Edge (PF >=1.35 @ 50k):    {'PASS' if pass_comb else 'FAIL'} (PF {comb_stats['max1_pf']:.2f}, Net ₹{comb_stats['max1_net']:+,.2f})")
+    print(f"  3. True OOS Edge (21 Stocks PF >=1.20):{'PASS' if pass_oos else 'FAIL'} (PF {oos_stats['max1_pf']:.2f}, Net ₹{oos_stats['max1_net']:+,.2f})")
+    verdict = "GO — Worth Paper Testing" if (pass_freq and pass_comb and pass_oos) else "NO-GO — Retire 5m ORVWB & Pivot to Daily/Swing"
+    print(f"  >>> VERDICT: {verdict} <<<")
+    print("==========================================================")
 
 
 if __name__ == "__main__":
