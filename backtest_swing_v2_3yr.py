@@ -14,8 +14,8 @@ from SmartApi import SmartConnect
 IST = timezone(timedelta(hours=5, minutes=30))
 EVAL_YEARS = 3
 FETCH_DAYS = 1460           # ~4 calendar yrs (1 yr warmup for 200 DMA + 3 yrs eval)
-MAX_SCAN_STOCKS = 180       # Auto-discovered liquid NSE F&O stocks (~3.5 min fetch)
-SLEEP_SEC = 1.1
+MAX_SCAN_STOCKS = 90      # Auto-discovered liquid NSE F&O stocks (~3.5 min fetch)
+SLEEP_SEC = 0.6
 
 START_CAPITAL = 50000.0
 MAX_SLOTS = 2               # Max 2 concurrent CNC positions (~₹25k each, 1x cash)
