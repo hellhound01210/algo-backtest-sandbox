@@ -1,0 +1,54 @@
+name: Stress Test Mom v3 (Breadth + 2-Tranche)
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Backtest years (excluding 1yr warmup)"
+        required: false
+        default: "10"
+      capital:
+        description: "Starting capital (INR)"
+        required: false
+        default: "500000"
+      target_vol:
+        description: "Target annualized portfolio volatility"
+        required: false
+        default: "0.18"
+      cost_bps:
+        description: "All-in friction per side in bps"
+        required: false
+        default: "22"
+
+jobs:
+  stress-test-v3:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance
+
+      - name: Run Mom v3 Stress Test
+        run: |
+          python stress_test_mom_v3.py \
+            --years "${{ github.event.inputs.years }}" \
+            --capital "${{ github.event.inputs.capital }}" \
+            --target-vol "${{ github.event.inputs.target_vol }}" \
+            --cost-bps "${{ github.event.inputs.cost_bps }}"
+
+      - name: Upload Mom v3 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mom-v3-stress-results
+          path: |
+            mom_v3_equity.csv
+            mom_v3_trades.csv
