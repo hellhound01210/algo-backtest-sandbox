@@ -1,0 +1,40 @@
+name: Daily Swing 3-Year Benchmark (3 Strategies)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-swing-3yr-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp pandas numpy requests logzero websocket-client pycryptodome
+
+      - name: Run 3-Year Daily Swing Benchmark
+        env:
+          ANGEL_HIST_API_KEY: ${{ secrets.ANGEL_HIST_API_KEY }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: python backtest_swing_3yr.py
+
+      - name: Upload 3-Year Swing Ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: swing-3yr-ledgers
+          path: Swing_3Yr_*_Ledger.csv
+          if-no-files-found: warn
