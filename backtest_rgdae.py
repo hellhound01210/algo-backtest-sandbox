@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, time as dtime
 from SmartApi import SmartConnect
 
 # ==============================================================================
-# CONFIGURATION & UNIVERSE
+# CONFIGURATION & 20-STOCK LIQUID NSE CASH UNIVERSE
 # ==============================================================================
 UNIVERSE_SYMBOLS = [
     "SHRIRAMFIN-EQ",
@@ -23,6 +23,16 @@ UNIVERSE_SYMBOLS = [
     "SBIN-EQ",
     "RELIANCE-EQ",
     "ICICIBANK-EQ",
+    "AXISBANK-EQ",
+    "VEDL-EQ",
+    "M&M-EQ",
+    "INFY-EQ",
+    "DLF-EQ",
+    "ADANIENT-EQ",
+    "INDUSINDBK-EQ",
+    "HINDALCO-EQ",
+    "HAL-EQ",
+    "BEL-EQ",
 ]
 
 NIFTY_TOKEN = "99926000"
@@ -33,23 +43,23 @@ SCRIP_MASTER_URL = (
 # Execution & Friction Constants
 ROUND_TRIP_FRICTION = 0.0015  # 0.15% total (STT + exchange + GST + brokerage + slippage)
 SIDE_FRICTION = ROUND_TRIP_FRICTION / 2.0
-COST_HURDLE_MULT = 6.0        # Target 1 must be >= 6x round-trip friction (0.90%)
-MAX_CONCURRENT_POS = 2
+COST_HURDLE_MULT = 3.5        # Target 1 must be >= 3.5x round-trip friction (~0.525%)
+MAX_CONCURRENT_POS = 3
 MAX_LEVERAGE = 2.0            # Conservative MIS cap
 DAILY_LOSS_LIMIT_PCT = 1.5    # Halt session at -1.5% daily equity drawdown
 MAX_CONSEC_LOSSES_DAY = 3
-MAX_SYMBOL_STOPS_DAY = 2
+MAX_SYMBOL_STOPS_DAY = 1      # Max 1 stop-out per symbol per day on 15m
 
-# Strategy Parameters
-ER_WINDOW = 12
-TREND_ER_MIN = 0.42           # Regime A: Trend
-RANGE_ER_MAX = 0.32           # Regime B: Range
-SHOCK_ATR_MULT = 2.5          # Regime C: Volatility shock lock
-TOP_N_STOCKS_IN_PLAY = 5
+# Strategy Parameters (15-Minute Structure)
+ER_WINDOW = 8                 # 8 x 15m = 2 hours of directional structure
+TREND_ER_MIN = 0.35           # Regime A: Trend
+INDEX_RANGE_ER_MAX = 0.45     # Regime B: Index balanced (no stock ER contradiction)
+SHOCK_ATR_MULT = 2.8          # Regime C: Volatility shock lock
+TOP_N_STOCKS_IN_PLAY = 6
 
 
 # ==============================================================================
-# ANGEL ONE SMARTAPI DATA PIPELINE
+# ANGEL ONE SMARTAPI DATA PIPELINE (15-MINUTE, 180-DAY CHUNKS)
 # ==============================================================================
 def get_env_any(*keys):
     for k in keys:
@@ -90,11 +100,11 @@ def fetch_token_map(symbols):
     return token_map
 
 
-def fetch_historical_5m(smart, symbol, token, total_days):
-    """Paginates Angel One 5-minute data safely in 85-day chunks with rate-limit backoff."""
+def fetch_historical_15m(smart, symbol, token, total_days):
+    """Paginates Angel One 15-minute data safely in 180-day chunks with exponential backoff."""
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=total_days)
-    chunk_days = 85
+    chunk_days = 180  # Angel One allows up to 200 days per FIFTEEN_MINUTE call
 
     all_rows = []
     cur_start = start_dt
@@ -104,14 +114,15 @@ def fetch_historical_5m(smart, symbol, token, total_days):
         params = {
             "exchange": "NSE",
             "symboltoken": str(token),
-            "interval": "FIVE_MINUTE",
+            "interval": "FIFTEEN_MINUTE",
             "fromdate": cur_start.strftime("%Y-%m-%d 09:15"),
             "todate": cur_end.strftime("%Y-%m-%d 15:30"),
         }
 
         success = False
-        for attempt in range(4):
-            time.sleep(0.45)  # Stay safely under 3 req/sec
+        last_err = ""
+        for attempt in range(6):
+            time.sleep(0.65)  # Gentle pacing to prevent rate-limit drops
             try:
                 res = smart.getCandleData(params)
                 if res and res.get("status") and res.get("data"):
@@ -122,16 +133,17 @@ def fetch_historical_5m(smart, symbol, token, total_days):
                     success = True
                     break
                 else:
-                    msg = res.get("message", "") if isinstance(res, dict) else str(res)
-                    if "rate" in msg.lower() or "exceed" in msg.lower() or "AB1004" in str(res):
-                        time.sleep(1.5 * (attempt + 1))
-                    else:
-                        time.sleep(1.0)
-            except Exception:
-                time.sleep(1.5 * (attempt + 1))
+                    last_err = str(res)
+                    time.sleep(2.0 * (attempt + 1))
+            except Exception as e:
+                last_err = str(e)
+                time.sleep(2.0 * (attempt + 1))
 
         if not success:
-            print(f"[WARN] Failed chunk {cur_start.date()} -> {cur_end.date()} for {symbol}")
+            print(
+                f"[WARN] Failed chunk {cur_start.date()} -> {cur_end.date()} "
+                f"for {symbol} | {last_err[:120]}"
+            )
 
         cur_start = cur_end + timedelta(days=1)
 
@@ -145,21 +157,20 @@ def fetch_historical_5m(smart, symbol, token, total_days):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=["open", "high", "low", "close"])
 
-    # Filter strictly to regular NSE market hours
     t = df["timestamp"].dt.time
-    df = df[(t >= dtime(9, 15)) & (t <= dtime(15, 25))].reset_index(drop=True)
+    df = df[(t >= dtime(9, 15)) & (t <= dtime(15, 15))].reset_index(drop=True)
     return df
 
 
 # ==============================================================================
-# FEATURE ENGINEERING (ZERO LOOKAHEAD)
+# FEATURE ENGINEERING (ZERO LOOKAHEAD, 15-MINUTE)
 # ==============================================================================
 def compute_indicators(df):
     df = df.copy()
     df["date"] = df["timestamp"].dt.date
     df["time"] = df["timestamp"].dt.time
 
-    # True Range & 5m ATR(14) + Baseline ATR(100) for shock detection
+    # True Range & 15m ATR(14) + Baseline ATR(60)
     prev_close = df["close"].shift(1)
     tr = pd.concat(
         [
@@ -170,15 +181,12 @@ def compute_indicators(df):
         axis=1,
     ).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
-    df["atr_base"] = df["atr"].rolling(100, min_periods=20).mean()
+    df["atr_base"] = df["atr"].rolling(60, min_periods=15).mean()
 
-    # 9-EMA for Engine 1 pullback anchor
-    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
-
-    # Volume 20-bar average (shifted by 1 to avoid self-inclusion)
+    # Volume 20-bar average (strictly lagged)
     df["vol_ma20"] = df["volume"].shift(1).rolling(20, min_periods=10).mean()
 
-    # Kaufman Efficiency Ratio (12-bar)
+    # Kaufman Efficiency Ratio (8-bar = 2 hours)
     direction = (df["close"] - df["close"].shift(ER_WINDOW)).abs()
     volatility = df["close"].diff().abs().rolling(ER_WINDOW).sum()
     df["er"] = np.where(volatility > 0, direction / volatility, 0.0)
@@ -211,29 +219,27 @@ def compute_indicators(df):
     df["day_high"] = grp["high"].cummax()
     df["day_low"] = grp["low"].cummin()
 
-    # 15-minute Opening Range (09:15, 09:20, 09:25 bars -> ready at 09:30)
-    orb_mask = df["time"].isin([dtime(9, 15), dtime(9, 20), dtime(9, 25)])
+    # 15-minute Opening Range (09:15 bar -> ready at 09:30 IST)
     orb_df = (
-        df[orb_mask]
+        df[df["time"] == dtime(9, 15)]
         .groupby("date")
         .agg(orb_high=("high", "max"), orb_low=("low", "min"))
     )
     df = df.merge(orb_df, on="date", how="left")
 
-    # Daily summary table for 09:25 Morning Scanner (strictly lagged 20-day baseline)
-    open_10m_mask = df["time"].isin([dtime(9, 15), dtime(9, 20)])
+    # Daily summary table for 09:30 Morning Scanner (strictly lagged 20-day baseline)
     daily_open = (
-        df[open_10m_mask]
+        df[df["time"] == dtime(9, 15)]
         .groupby("date")
-        .agg(open_vol10=("volume", "sum"), day_open=("open", "first"))
+        .agg(open_vol15=("volume", "sum"), day_open=("open", "first"))
     )
     daily_close = df.groupby("date").agg(day_close=("close", "last"))
     daily = daily_open.join(daily_close)
     daily["prev_close"] = daily["day_close"].shift(1)
     daily["gap_pct"] = (daily["day_open"] - daily["prev_close"]).abs() / daily["prev_close"] * 100.0
-    daily["avg_open_vol20"] = daily["open_vol10"].shift(1).rolling(20, min_periods=5).mean()
+    daily["avg_open_vol20"] = daily["open_vol15"].shift(1).rolling(20, min_periods=5).mean()
     daily["open_rvol"] = np.where(
-        daily["avg_open_vol20"] > 0, daily["open_vol10"] / daily["avg_open_vol20"], np.nan
+        daily["avg_open_vol20"] > 0, daily["open_vol15"] / daily["avg_open_vol20"], np.nan
     )
 
     df = df.drop(columns=["_pv", "_p2v"])
@@ -241,7 +247,6 @@ def compute_indicators(df):
 
 
 def build_synthetic_index(stock_dfs):
-    """Fallback equal-weighted index if Nifty 50 token returns insufficient data."""
     frames = []
     for sym, df in stock_dfs.items():
         s = df.set_index("timestamp")["close"].pct_change().rename(sym)
@@ -297,17 +302,6 @@ class Position:
         self.best_price = entry_price
 
 
-class PendingOrder:
-    def __init__(self, symbol, engine, side, limit_price, stop_price, atr, expires_in=3):
-        self.symbol = symbol
-        self.engine = engine
-        self.side = side
-        self.limit_price = limit_price
-        self.stop_price = stop_price
-        self.atr = atr
-        self.ttl = expires_in
-
-
 def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
     idx_lookup = index_df.set_index("timestamp").to_dict("index")
     sym_lookups = {
@@ -327,7 +321,7 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
     daily_records = []
 
     for cur_date in all_dates:
-        # 1. Morning Scanner at 09:25 IST (strictly pre-09:25 data)
+        # 1. Morning Scanner at 09:30 IST (strictly 09:15 bar vs lagged 20d avg)
         candidates = []
         for sym, dstat in daily_stats.items():
             if cur_date not in dstat.index:
@@ -337,7 +331,7 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
             gap = row["gap_pct"]
             if pd.isna(rvol) or pd.isna(gap):
                 continue
-            if rvol >= 1.25 and gap <= 4.5:
+            if rvol >= 1.15 and gap <= 4.5:
                 candidates.append((sym, rvol))
 
         candidates.sort(key=lambda x: x[1], reverse=True)
@@ -348,7 +342,6 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
         consec_losses = 0
         symbol_stops = {s: 0 for s in active_symbols}
         open_positions = {}
-        pending_orders = {}
         day_trades = 0
 
         timestamps = date_timestamps.get(cur_date, [])
@@ -392,12 +385,12 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                 else:
                     pos.best_price = min(pos.best_price, bar["low"])
 
-                # 1. Hard EOD Flatten at 15:05 IST
-                if bar_time >= dtime(15, 5):
+                # 1. Hard EOD Flatten on the 15:00 bar close (15:15 IST)
+                if bar_time >= dtime(15, 0):
                     exit_reason = "EOD_FLATTEN"
                     exit_price = bar["close"]
 
-                # 2. Check Stop-Loss (conservative: stop evaluated before target)
+                # 2. Check Stop-Loss (conservative: evaluated before target)
                 elif pos.side == 1 and bar["low"] <= pos.stop_price:
                     exit_reason = "STOP_LOSS" if not pos.partial_done else "TRAIL_STOP"
                     exit_price = min(bar["open"], pos.stop_price)
@@ -421,24 +414,24 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                             pos.partial_done = True
                             pos.stop_price = pos.entry_price * (1.0 + pos.side * 0.0015)
                     if pos.partial_done:
-                        trail = pos.best_price - pos.side * (1.8 * bar["atr"])
+                        trail = pos.best_price - pos.side * (1.6 * bar["atr"])
                         if pos.side == 1:
                             pos.stop_price = max(pos.stop_price, trail)
                         else:
                             pos.stop_price = min(pos.stop_price, trail)
 
-                # 4. Engine 2: Target near VWAP or 8-bar Time Stop
+                # 4. Engine 2: Target near VWAP or 6-bar (90m) Time Stop
                 elif pos.engine == "E2_VWAP":
-                    dyn_target = bar["vwap"] - pos.side * (0.25 * bar["vwap_std"])
+                    dyn_target = bar["vwap"] - pos.side * (0.15 * bar["vwap_std"])
                     hit_target = (pos.side == 1 and bar["high"] >= dyn_target) or (
                         pos.side == -1 and bar["low"] <= dyn_target
                     )
                     if hit_target:
                         exit_reason = "TARGET_VWAP"
                         exit_price = dyn_target
-                    elif pos.bars_held >= 8:
+                    elif pos.bars_held >= 6:
                         progress = (bar["close"] - pos.entry_price) * pos.side
-                        if progress < 0.5 * pos.risk_per_share:
+                        if progress < 0.4 * pos.risk_per_share:
                             exit_reason = "TIME_STOP"
                             exit_price = bar["close"]
 
@@ -458,6 +451,7 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                     trades.append(
                         {
                             "date": cur_date,
+                            "year": cur_date.year,
                             "symbol": sym,
                             "engine": pos.engine,
                             "side": "LONG" if pos.side == 1 else "SHORT",
@@ -482,83 +476,29 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                     else:
                         consec_losses = 0
 
-                    # Portfolio Circuit Breakers
                     day_dd_pct = (day_start_equity - equity) / day_start_equity * 100.0
                     if (
                         day_dd_pct >= DAILY_LOSS_LIMIT_PCT
                         or consec_losses >= MAX_CONSEC_LOSSES_DAY
                     ):
                         day_halted = True
-                        pending_orders.clear()
 
             # ------------------------------------------------------------------
-            # B. CHECK PENDING LIMIT ORDERS (Engine 1 Pullback Entries)
-            # ------------------------------------------------------------------
-            if day_halted or bar_time >= dtime(14, 30):
-                pending_orders.clear()
-            else:
-                for sym in list(pending_orders.keys()):
-                    po = pending_orders[sym]
-                    bar = sym_lookups[sym].get(ts)
-                    if (
-                        bar is None
-                        or sym in open_positions
-                        or len(open_positions) >= MAX_CONCURRENT_POS
-                    ):
-                        del pending_orders[sym]
-                        continue
-
-                    fill_px = None
-                    if po.side == 1 and bar["low"] <= po.limit_price:
-                        fill_px = min(bar["open"], po.limit_price)
-                    elif po.side == -1 and bar["high"] >= po.limit_price:
-                        fill_px = max(bar["open"], po.limit_price)
-
-                    if fill_px is not None:
-                        stop_dist = (
-                            (fill_px - po.stop_price)
-                            if po.side == 1
-                            else (po.stop_price - fill_px)
-                        )
-                        if stop_dist > 0:
-                            risk_amt = equity * (risk_pct / 100.0)
-                            qty = int(risk_amt / stop_dist)
-                            max_qty = int((equity * MAX_LEVERAGE) / fill_px)
-                            qty = min(qty, max_qty)
-                            if qty >= 1:
-                                open_positions[sym] = Position(
-                                    symbol=sym,
-                                    engine=po.engine,
-                                    side=po.side,
-                                    entry_time=ts,
-                                    entry_price=fill_px,
-                                    stop_price=po.stop_price,
-                                    target_price=fill_px + po.side * 1.5 * stop_dist,
-                                    qty=qty,
-                                    atr_at_entry=po.atr,
-                                )
-                        del pending_orders[sym]
-                    else:
-                        po.ttl -= 1
-                        if po.ttl <= 0:
-                            del pending_orders[sym]
-
-            # ------------------------------------------------------------------
-            # C. REGIME ROUTER & NEW SIGNAL GENERATION
+            # B. REGIME ROUTER & NEW SIGNAL GENERATION
             # ------------------------------------------------------------------
             if (
                 day_halted
                 or idx_shock
-                or bar_time < dtime(9, 35)
-                or bar_time > dtime(14, 15)
+                or bar_time < dtime(9, 30)
+                or bar_time > dtime(14, 0)
                 or len(open_positions) >= MAX_CONCURRENT_POS
             ):
                 continue
 
             for sym in active_symbols:
                 if (
-                    sym in open_positions
-                    or sym in pending_orders
+                    len(open_positions) >= MAX_CONCURRENT_POS
+                    or sym in open_positions
                     or symbol_stops.get(sym, 0) >= MAX_SYMBOL_STOPS_DAY
                 ):
                     continue
@@ -580,12 +520,11 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                     if bar["atr"] >= SHOCK_ATR_MULT * bar["atr_base"]:
                         continue
 
-                # --- REGIME A: TREND -> ENGINE 1 (ORB + MICRO-PULLBACK) ---
+                # --- REGIME A: TREND -> ENGINE 1 (15m ORB DIRECT BREAKOUT) ---
                 if (
-                    dtime(9, 35) <= bar_time <= dtime(13, 30)
+                    dtime(9, 30) <= bar_time <= dtime(13, 45)
                     and bar["er"] >= TREND_ER_MIN
-                    and idx_er >= 0.35
-                    and bar["volume"] >= 1.5 * bar["vol_ma20"]
+                    and bar["volume"] >= 1.25 * bar["vol_ma20"]
                 ):
                     # Long Breakout
                     if (
@@ -594,14 +533,31 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                         and bar["close"] > bar["vwap"]
                         and idx_trend_dir == 1
                     ):
-                        limit_px = max(bar["orb_high"], bar["ema9"])
-                        stop_px = limit_px - 1.2 * bar["atr"]
-                        t1_dist_pct = (1.5 * (limit_px - stop_px)) / limit_px
-                        if t1_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION:
-                            pending_orders[sym] = PendingOrder(
-                                sym, "E1_ORB", 1, limit_px, stop_px, bar["atr"], expires_in=3
+                        entry_px = bar["close"]
+                        stop_px = entry_px - 1.5 * bar["atr"]
+                        stop_dist = entry_px - stop_px
+                        t1_dist_pct = (1.5 * stop_dist) / entry_px
+                        if (
+                            stop_dist > 0
+                            and t1_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION
+                        ):
+                            qty = min(
+                                int((equity * (risk_pct / 100.0)) / stop_dist),
+                                int((equity * MAX_LEVERAGE) / entry_px),
                             )
-                            continue
+                            if qty >= 1:
+                                open_positions[sym] = Position(
+                                    sym,
+                                    "E1_ORB",
+                                    1,
+                                    ts,
+                                    entry_px,
+                                    stop_px,
+                                    entry_px + 1.5 * stop_dist,
+                                    qty,
+                                    bar["atr"],
+                                )
+                                continue
 
                     # Short Breakout
                     if (
@@ -610,36 +566,51 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                         and bar["close"] < bar["vwap"]
                         and idx_trend_dir == -1
                     ):
-                        limit_px = min(bar["orb_low"], bar["ema9"])
-                        stop_px = limit_px + 1.2 * bar["atr"]
-                        t1_dist_pct = (1.5 * (stop_px - limit_px)) / limit_px
-                        if t1_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION:
-                            pending_orders[sym] = PendingOrder(
-                                sym, "E1_ORB", -1, limit_px, stop_px, bar["atr"], expires_in=3
+                        entry_px = bar["close"]
+                        stop_px = entry_px + 1.5 * bar["atr"]
+                        stop_dist = stop_px - entry_px
+                        t1_dist_pct = (1.5 * stop_dist) / entry_px
+                        if (
+                            stop_dist > 0
+                            and t1_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION
+                        ):
+                            qty = min(
+                                int((equity * (risk_pct / 100.0)) / stop_dist),
+                                int((equity * MAX_LEVERAGE) / entry_px),
                             )
-                            continue
+                            if qty >= 1:
+                                open_positions[sym] = Position(
+                                    sym,
+                                    "E1_ORB",
+                                    -1,
+                                    ts,
+                                    entry_px,
+                                    stop_px,
+                                    entry_px - 1.5 * stop_dist,
+                                    qty,
+                                    bar["atr"],
+                                )
+                                continue
 
-                # --- REGIME B: RANGE -> ENGINE 2 (VWAP Z-SCORE EXHAUSTION) ---
+                # --- REGIME B: INDEX BALANCED -> ENGINE 2 (VWAP EXHAUSTION) ---
                 if (
-                    dtime(10, 15) <= bar_time <= dtime(14, 15)
-                    and bar["er"] <= RANGE_ER_MAX
-                    and idx_er <= 0.38
-                    and len(open_positions) < MAX_CONCURRENT_POS
+                    dtime(10, 0) <= bar_time <= dtime(14, 0)
+                    and idx_er <= INDEX_RANGE_ER_MAX
                 ):
                     prev_mid = (prev["high"] + prev["low"]) / 2.0
+
                     # Long Exhaustion Reversion
                     if (
-                        prev["z_vwap"] <= -2.2
-                        and prev["rsi7"] <= 25.0
+                        prev["z_vwap"] <= -1.8
+                        and prev["rsi7"] <= 30.0
                         and bar["close"] > prev_mid
-                        and bar["volume"] <= prev["volume"]
                         and not idx_at_low
                     ):
                         entry_px = bar["close"]
-                        stop_px = min(prev["low"], bar["low"]) - 0.8 * bar["atr"]
-                        target_px = bar["vwap"] - 0.25 * bar["vwap_std"]
-                        target_dist_pct = (target_px - entry_px) / entry_px
+                        stop_px = min(prev["low"], bar["low"]) - 0.5 * bar["atr"]
+                        target_px = bar["vwap"] - 0.15 * bar["vwap_std"]
                         stop_dist = entry_px - stop_px
+                        target_dist_pct = (target_px - entry_px) / entry_px
                         if (
                             stop_dist > 0
                             and target_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION
@@ -651,23 +622,30 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                             )
                             if qty >= 1:
                                 open_positions[sym] = Position(
-                                    sym, "E2_VWAP", 1, ts, entry_px, stop_px, target_px, qty, bar["atr"]
+                                    sym,
+                                    "E2_VWAP",
+                                    1,
+                                    ts,
+                                    entry_px,
+                                    stop_px,
+                                    target_px,
+                                    qty,
+                                    bar["atr"],
                                 )
                                 continue
 
                     # Short Exhaustion Reversion
                     if (
-                        prev["z_vwap"] >= 2.2
-                        and prev["rsi7"] >= 75.0
+                        prev["z_vwap"] >= 1.8
+                        and prev["rsi7"] >= 70.0
                         and bar["close"] < prev_mid
-                        and bar["volume"] <= prev["volume"]
                         and not idx_at_high
                     ):
                         entry_px = bar["close"]
-                        stop_px = max(prev["high"], bar["high"]) + 0.8 * bar["atr"]
-                        target_px = bar["vwap"] + 0.25 * bar["vwap_std"]
-                        target_dist_pct = (entry_px - target_px) / entry_px
+                        stop_px = max(prev["high"], bar["high"]) + 0.5 * bar["atr"]
+                        target_px = bar["vwap"] + 0.15 * bar["vwap_std"]
                         stop_dist = stop_px - entry_px
+                        target_dist_pct = (entry_px - target_px) / entry_px
                         if (
                             stop_dist > 0
                             and target_dist_pct >= COST_HURDLE_MULT * ROUND_TRIP_FRICTION
@@ -679,7 +657,15 @@ def run_backtest(stock_dfs, daily_stats, index_df, initial_capital, risk_pct):
                             )
                             if qty >= 1:
                                 open_positions[sym] = Position(
-                                    sym, "E2_VWAP", -1, ts, entry_px, stop_px, target_px, qty, bar["atr"]
+                                    sym,
+                                    "E2_VWAP",
+                                    -1,
+                                    ts,
+                                    entry_px,
+                                    stop_px,
+                                    target_px,
+                                    qty,
+                                    bar["atr"],
                                 )
                                 continue
 
@@ -726,7 +712,7 @@ def summarize_slice(tdf, initial_cap, label):
 
 def print_full_report(trades_df, daily_df, initial_capital):
     print("\n" + "=" * 72)
-    print("REGIME-GATED DUAL-ALPHA ENSEMBLE (RG-DAE) — BACKTEST REPORT")
+    print("RG-DAE v2 (15m MULTI-YEAR ENSEMBLE) — BACKTEST REPORT")
     print("=" * 72)
 
     total_days = len(daily_df)
@@ -745,18 +731,30 @@ def print_full_report(trades_df, daily_df, initial_capital):
 
     # 2. In-Sample (First 60%) vs Out-of-Sample (Last 40%)
     split_idx = int(len(daily_df) * 0.60)
-    if split_idx > 0 and split_idx < len(daily_df):
+    if 0 < split_idx < len(daily_df):
         split_date = daily_df.iloc[split_idx]["date"]
         is_trades = trades_df[trades_df["date"] < split_date]
         oos_trades = trades_df[trades_df["date"] >= split_date]
         summarize_slice(is_trades, initial_capital, f"IN-SAMPLE (< {split_date})")
         summarize_slice(oos_trades, initial_capital, f"OUT-OF-SAMPLE (>= {split_date})")
 
-    # 3. Engine Attribution
+    # 3. Year-by-Year Breakdown
+    print("\n--- YEAR-BY-YEAR BREAKDOWN ---")
+    for yr, grp in trades_df.groupby("year"):
+        wins = (grp["pnl"] > 0).sum()
+        gp = grp[grp["pnl"] > 0]["pnl"].sum()
+        gl = abs(grp[grp["pnl"] <= 0]["pnl"].sum())
+        pf = gp / gl if gl > 0 else float("inf")
+        print(
+            f"{yr}: Trades={len(grp):3d} | WR={(wins/len(grp))*100:5.1f}% | "
+            f"PF={pf:4.2f} | AvgR={grp['r_mult'].mean():+.3f}R | Net=Rs {grp['pnl'].sum():+10,.2f}"
+        )
+
+    # 4. Engine Attribution
     for eng in sorted(trades_df["engine"].unique()):
         summarize_slice(trades_df[trades_df["engine"] == eng], initial_capital, f"ENGINE: {eng}")
 
-    # 4. Outlier Removal Stress Test (Strip Top 5% Winners + Best Day)
+    # 5. Outlier Removal Stress Test (Strip Top 5% Winners + Best Day)
     n_strip = max(1, math.ceil(len(trades_df) * 0.05))
     no_top5 = trades_df.sort_values("pnl", ascending=False).iloc[n_strip:]
     best_day = trades_df.groupby("date")["pnl"].sum().idxmax()
@@ -767,7 +765,7 @@ def print_full_report(trades_df, daily_df, initial_capital):
         f"OUTLIER STRESS TEST (Stripped Top {n_strip} Trades & Best Day {best_day})",
     )
 
-    # 5. Exit Reason Breakdown
+    # 6. Exit Reason Breakdown
     print("\n--- EXIT REASON BREAKDOWN ---")
     summary = trades_df.groupby("reason").agg(
         count=("pnl", "count"),
@@ -780,7 +778,7 @@ def print_full_report(trades_df, daily_df, initial_capital):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--days", type=int, default=365)
+    parser.add_argument("--days", type=int, default=730)
     parser.add_argument("--capital", type=float, default=100000.0)
     parser.add_argument("--risk", type=float, default=0.75)
     args = parser.parse_args()
@@ -788,14 +786,14 @@ def main():
     smart = connect_angel()
     token_map = fetch_token_map(UNIVERSE_SYMBOLS)
 
-    print(f"[DATA] Fetching {args.days} days of 5m data for NIFTY 50 & {len(token_map)} stocks...")
-    raw_nifty = fetch_historical_5m(smart, "NIFTY50", NIFTY_TOKEN, args.days)
+    print(f"[DATA] Fetching {args.days} days of 15m data for NIFTY 50 & {len(token_map)} stocks...")
+    raw_nifty = fetch_historical_15m(smart, "NIFTY50", NIFTY_TOKEN, args.days)
 
     stock_dfs = {}
     daily_stats = {}
     for sym, tok in token_map.items():
-        raw = fetch_historical_5m(smart, sym, tok, args.days)
-        if len(raw) < 500:
+        raw = fetch_historical_15m(smart, sym, tok, args.days)
+        if len(raw) < 300:
             print(f"[SKIP] {sym}: insufficient bars ({len(raw)})")
             continue
         feat_df, dstat = compute_indicators(raw)
@@ -806,7 +804,7 @@ def main():
     if len(stock_dfs) < 3:
         raise RuntimeError("Too few symbols loaded to run portfolio backtest.")
 
-    if len(raw_nifty) < 500:
+    if len(raw_nifty) < 300:
         print("[WARN] NIFTY 50 index bars insufficient; building synthetic basket index.")
         raw_nifty = build_synthetic_index(stock_dfs)
     index_df, _ = compute_indicators(raw_nifty)
