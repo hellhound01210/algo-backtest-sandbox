@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       days:
-        description: "Historical lookback days (e.g. 365)"
+        description: "Historical lookback days (e.g. 730 for 2 yrs, 1095 for 3 yrs)"
         required: true
-        default: "365"
+        default: "730"
       capital:
         description: "Starting Capital (INR)"
         required: true
