@@ -9,7 +9,7 @@ import pyotp
 from SmartApi import SmartConnect
 
 # ==============================================================================
-# 1. CONFIGURATION & UNIVERSES (1-TO-1 PARITY WITH orvwb_bot.py)
+# 1. CONFIGURATION & UNIVERSES (ORVWB v6.2 — LEADING SCANNER + NIFTY REGIME)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "365"))
@@ -22,7 +22,14 @@ LIVE_START_CAPITAL_1X = 50000.0
 MAX_DAILY_TRADES_CAP = 1
 SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
 
-# Group A: Your Current 9 Active Watchlist Leaders (exact exchange & rank order)
+# v6.2 Leading Scanner & Regime Parameters
+USE_NIFTY_REGIME_GATE = True   # Require Nifty 50 Prev-Day Close vs Daily EMA20 alignment
+USE_STOCK_EMA20_GATE = True    # Require Stock Prev-Day Close vs Daily EMA20 alignment
+MIN_RVOL_0930 = 1.50           # Opening 15m volume >= 1.5x its 20-day average
+MIN_ADR14_PCT = 2.00           # Prior 14-day Average Daily Range >= 2.0%
+MIN_OR_ATR_MULT = 0.80         # Skip compressed/dead opening ranges
+MAX_OR_ATR_MULT = 3.40         # Skip overextended opening ranges
+
 GROUP_A_WATCHLIST = [
     {"symbol": "POLICYBZR", "exchange": "NSE", "token": None},
     {"symbol": "MCX", "exchange": "NSE", "token": None},
@@ -35,7 +42,6 @@ GROUP_A_WATCHLIST = [
     {"symbol": "BAJFINANCE", "exchange": "NSE", "token": None},
 ]
 
-# Group B: 6 Out-of-Sample Stress-Test Stocks (zero selection bias; SBIN tests Engine B)
 GROUP_B_OOS = [
     {"symbol": "TRENT", "exchange": "NSE", "token": None},
     {"symbol": "BEL", "exchange": "NSE", "token": None},
@@ -44,8 +50,6 @@ GROUP_B_OOS = [
     {"symbol": "ICICIBANK", "exchange": "NSE", "token": None},
     {"symbol": "RELIANCE", "exchange": "NSE", "token": None},
 ]
-
-PSU_GRINDERS = ["SBIN", "BANKBARODA", "PNB", "CANBK", "NTPC", "POWERGRID", "COALINDIA"]
 
 CONVICTION_CAP_MAP = {0: 70000.0, 1: 85000.0, 2: 115000.0, 3: 135000.0}
 CONVICTION_LABEL_MAP = {
@@ -63,7 +67,7 @@ TIER_PRIORITY_MAP = {
 
 
 # ==============================================================================
-# 2. SMARTAPI AUTH, SCRIP MASTER & 365-DAY PAGINATED FETCHER
+# 2. SMARTAPI AUTH, SCRIP MASTER, NIFTY REGIME & 365-DAY PAGINATED FETCHER
 # ==============================================================================
 def get_angel_session() -> SmartConnect:
     api_key = (os.environ.get("ANGEL_HIST_API_KEY") or os.environ.get("ANGEL_API_KEY") or "").strip()
@@ -121,13 +125,69 @@ def resolve_token(scrip_df: pd.DataFrame, item: dict) -> str:
     return "" if sub.empty else str(sub.iloc[0]["token"])
 
 
+def fetch_nifty_daily_regime(smart_api: SmartConnect, scrip_df: pd.DataFrame, days_back: int) -> dict:
+    """
+    Fetches Nifty 50 ONE_DAY candles (token 99926000, fallback NIFTYBEES-EQ)
+    and returns {date_str: 'BULL' | 'BEAR'} using strictly prior-day Close vs EMA20.
+    """
+    now_ist = datetime.now(IST)
+    from_dt = now_ist - timedelta(days=days_back + 60)
+    candidates = [("Nifty 50", "NSE", "99926000")]
+
+    bees = scrip_df[(scrip_df["exch_seg"] == "NSE") & (scrip_df["symbol"] == "NIFTYBEES-EQ")]
+    if not bees.empty:
+        candidates.append(("NIFTYBEES-EQ", "NSE", str(bees.iloc[0]["token"])))
+
+    raw_rows = None
+    used_label = ""
+    for label, exch, tok in candidates:
+        params = {
+            "exchange": exch,
+            "symboltoken": tok,
+            "interval": "ONE_DAY",
+            "fromdate": from_dt.strftime("%Y-%m-%d 09:15"),
+            "todate": now_ist.strftime("%Y-%m-%d 15:30"),
+        }
+        for attempt in range(3):
+            try:
+                time.sleep(1.2 + attempt)
+                res = smart_api.getCandleData(params)
+                if res and res.get("status") and res.get("data"):
+                    raw_rows = res["data"]
+                    used_label = label
+                    break
+            except Exception as e:
+                print(f"[Warn] Nifty regime fetch ({label}) try {attempt + 1}: {e}")
+        if raw_rows:
+            break
+
+    if not raw_rows:
+        print("[Warn] Could not fetch Nifty 50 daily regime. Continuing without Nifty gate.")
+        return {}
+
+    ndf = pd.DataFrame(raw_rows, columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
+    ndf["Date"] = pd.to_datetime(ndf["Timestamp"]).dt.strftime("%Y-%m-%d")
+    ndf["Close"] = pd.to_numeric(ndf["Close"], errors="coerce")
+    ndf = ndf.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
+    ndf["EMA20"] = ndf["Close"].ewm(span=20, adjust=False).mean()
+    ndf["Prev_Close"] = ndf["Close"].shift(1)
+    ndf["Prev_EMA20"] = ndf["EMA20"].shift(1)
+
+    regime_map = {}
+    for _, r in ndf.dropna(subset=["Prev_Close", "Prev_EMA20"]).iterrows():
+        regime_map[r["Date"]] = "BULL" if r["Prev_Close"] > r["Prev_EMA20"] else "BEAR"
+
+    bull_days = sum(1 for v in regime_map.values() if v == "BULL")
+    bear_days = sum(1 for v in regime_map.values() if v == "BEAR")
+    print(f"Nifty 50 Daily Regime loaded via {used_label}: {bull_days} BULL days / {bear_days} BEAR days.")
+    return regime_map
+
+
 def fetch_5m_candles_paginated(
     smart_api: SmartConnect, exchange: str, token: str, ticker_label: str, days_back: int = LOOKBACK_DAYS
 ) -> pd.DataFrame:
     now_ist = datetime.now(IST)
     frames = []
-
-    # Build consecutive 90-day chunks from oldest -> newest
     chunks = []
     cur = days_back
     while cur > 0:
@@ -171,22 +231,11 @@ def fetch_5m_candles_paginated(
     df = df.drop_duplicates(subset=["Timestamp"], keep="last").sort_values("Timestamp")
     for col in ("Open", "High", "Low", "Close", "Volume"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.set_index("Timestamp")
-
-    # Corporate-action sanity check (>20% overnight unadjusted gap)
-    day_open = df.groupby(df.index.date)["Open"].first()
-    prev_close = df.groupby(df.index.date)["Close"].last().shift(1)
-    gaps = ((day_open - prev_close).abs() / prev_close).dropna()
-    flagged = gaps[gaps > 0.20]
-    if not flagged.empty:
-        dates_str = ", ".join(str(d) for d in flagged.index)
-        print(f"  [Corporate Action Flag] {ticker_label}: >20% overnight gap on {dates_str}")
-
-    return df
+    return df.set_index("Timestamp")
 
 
 # ==============================================================================
-# 3. EXACT ANGEL ONE CHARGES & COST MODEL (FROM orvwb_bot.py)
+# 3. EXACT ANGEL ONE CHARGES & COST MODEL
 # ==============================================================================
 def calculate_angel_one_charges(buy_val: float, sell_val: float, exchange: str = "NSE", orders: int = 2) -> float:
     turnover = buy_val + sell_val
@@ -214,12 +263,7 @@ def calculate_angel_one_charges(buy_val: float, sell_val: float, exchange: str =
 
 
 def compute_real_trade_pnl(
-    entry_price: float,
-    per_share_gross: float,
-    side: str,
-    exchange: str,
-    status: str,
-    capital: float,
+    entry_price: float, per_share_gross: float, side: str, exchange: str, status: str, capital: float
 ) -> float:
     qty = int(capital // entry_price)
     if qty < 1:
@@ -238,7 +282,7 @@ def compute_real_trade_pnl(
 
 
 # ==============================================================================
-# 4. EXACT ORVWB v6 INDICATORS & SIGNAL ENGINE (FROM orvwb_bot.py)
+# 4. ORVWB v6.2 INDICATORS (09:30 RVOL + 14D ADR% + PRIOR-DAY DAILY EMA20)
 # ==============================================================================
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
@@ -256,15 +300,40 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["Cum_PV"] = df.groupby("Date")["PV"].cumsum()
     df["Cum_Vol"] = df.groupby("Date")["Volume"].cumsum()
     df["VWAP"] = np.where(df["Cum_Vol"] > 0, df["Cum_PV"] / df["Cum_Vol"], hlc3)
+
+    # Strictly prior-day Stock Daily EMA20 & 14-day ADR% (zero lookahead)
+    daily_agg = df.groupby("Date").agg(
+        Day_High=("High", "max"),
+        Day_Low=("Low", "min"),
+        Day_Close=("Close", "last"),
+    )
+    daily_agg["Daily_EMA20"] = daily_agg["Day_Close"].ewm(span=20, adjust=False).mean()
+    daily_agg["Prev_Day_Close"] = daily_agg["Day_Close"].shift(1)
+    daily_agg["Prev_Day_EMA20"] = daily_agg["Daily_EMA20"].shift(1)
+
+    day_range_pct = ((daily_agg["Day_High"] - daily_agg["Day_Low"]) / daily_agg["Day_Close"]) * 100.0
+    daily_agg["Prev_ADR14_Pct"] = day_range_pct.shift(1).rolling(14, min_periods=5).mean()
+
+    # Live 09:30 RVOL: Today's opening 15m volume / prior 20-day avg opening 15m volume
+    or_slice = df.between_time("09:15", "09:25")
+    or_vol_daily = or_slice.groupby("Date")["Volume"].sum()
+    or_vol_avg20 = or_vol_daily.shift(1).rolling(20, min_periods=5).mean()
+    rvol_0930 = or_vol_daily / or_vol_avg20.replace(0, np.nan)
+
+    df["Prev_Day_Close"] = df["Date"].map(daily_agg["Prev_Day_Close"])
+    df["Prev_Day_EMA20"] = df["Date"].map(daily_agg["Prev_Day_EMA20"])
+    df["Prev_ADR14_Pct"] = df["Date"].map(daily_agg["Prev_ADR14_Pct"])
+    df["RVOL_0930"] = df["Date"].map(rvol_0930)
     return df
 
 
-def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label: str) -> list:
+def simulate_orvwb_v62(
+    df: pd.DataFrame, symbol: str, exchange: str, group_label: str, nifty_regime: dict
+) -> list:
     if df.empty:
         return []
     df = compute_indicators(df)
-    use_eng_a = not any(psu in symbol.upper() for psu in PSU_GRINDERS)
-    engine_name = "Engine A (35/65)" if use_eng_a else "Engine B (2.5R Run)"
+    engine_name = "Engine A v6.2 (RVOL+ADR)"
     trades = []
 
     for trade_date, day_df in df.groupby("Date"):
@@ -272,12 +341,45 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
         if len(or_bars) < 3:
             continue
 
+        date_str = str(trade_date)
+        prev_c = float(day_df["Prev_Day_Close"].iloc[0])
+        prev_ema = float(day_df["Prev_Day_EMA20"].iloc[0])
+        adr14 = float(day_df["Prev_ADR14_Pct"].iloc[0])
+        rvol = float(day_df["RVOL_0930"].iloc[0])
+
+        # Leading Scanner Gates (known by 09:30:00 IST)
+        if np.isnan(adr14) or adr14 < MIN_ADR14_PCT:
+            continue
+        if np.isnan(rvol) or rvol < MIN_RVOL_0930:
+            continue
+
+        # Stock Daily EMA20 alignment
+        if USE_STOCK_EMA20_GATE:
+            if np.isnan(prev_c) or np.isnan(prev_ema):
+                continue
+            stock_long_ok = prev_c > prev_ema
+            stock_short_ok = prev_c < prev_ema
+        else:
+            stock_long_ok = stock_short_ok = True
+
+        # Nifty 50 Daily EMA20 alignment
+        if USE_NIFTY_REGIME_GATE and nifty_regime:
+            n_reg = nifty_regime.get(date_str)
+            nifty_long_ok = (n_reg != "BEAR")
+            nifty_short_ok = (n_reg != "BULL")
+        else:
+            nifty_long_ok = nifty_short_ok = True
+
+        allow_long = stock_long_ok and nifty_long_ok
+        allow_short = stock_short_ok and nifty_short_ok
+        if not (allow_long or allow_short):
+            continue
+
         or_high = float(or_bars["High"].max())
         or_low = float(or_bars["Low"].min())
         or_mid = (or_high + or_low) * 0.5
         or_width = or_high - or_low
 
-        entry_end = "11:10" if use_eng_a else "11:25"
         active_bars = day_df.between_time("09:30", "15:15")
         if len(active_bars) < 1:
             continue
@@ -314,7 +416,7 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
                         exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
                         pos = 0
                         break
-                    if use_eng_a and not tp1_hit and h >= tp1_price:
+                    if not tp1_hit and h >= tp1_price:
                         realized_r += 0.35 * 1.0
                         rem_weight = 0.65
                         active_stop = entry_price + (0.15 * init_risk)
@@ -332,7 +434,7 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
                         exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
                         pos = 0
                         break
-                    if use_eng_a and not tp1_hit and l <= tp1_price:
+                    if not tp1_hit and l <= tp1_price:
                         realized_r += 0.35 * 1.0
                         rem_weight = 0.65
                         active_stop = entry_price - (0.15 * init_risk)
@@ -352,39 +454,33 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
                     pos = 0
                     break
 
-            if pos == 0 and entry_time is None and t_str <= entry_end:
+            if pos == 0 and entry_time is None and t_str <= "11:10":
                 if c < MIN_SHARE_PRICE:
                     continue
 
                 bar_range = max(h - l, 0.05)
                 body_pct = abs(c - o) / bar_range
+                or_valid = (MIN_OR_ATR_MULT * atr) <= or_width <= (MAX_OR_ATR_MULT * atr)
+                has_vol = v >= (1.10 * avg_vol)
+                strong_body = body_pct >= 0.45
+                bull_top = ((h - c) / bar_range) <= 0.35
+                bear_bot = ((c - l) / bar_range) <= 0.35
 
-                if use_eng_a:
-                    or_valid = 0 < or_width <= (3.4 * atr)
-                    has_vol = v >= (1.10 * avg_vol)
-                    strong_body = body_pct >= 0.45
-                    bull_top = ((h - c) / bar_range) <= 0.35
-                    bear_bot = ((c - l) / bar_range) <= 0.35
-
-                    long_sig = (
-                        or_valid and has_vol and strong_body and bull_top
-                        and (c > or_high) and (c > vwap) and (c > ema20)
-                    )
-                    short_sig = (
-                        or_valid and has_vol and strong_body and bear_bot
-                        and (c < or_low) and (c < vwap) and (c < ema20)
-                    )
-                else:
-                    has_vol = v > (1.20 * avg_vol)
-                    long_sig = has_vol and (c > or_high) and (c > vwap)
-                    short_sig = has_vol and (c < or_low) and (c < vwap)
+                long_sig = (
+                    allow_long and or_valid and has_vol and strong_body and bull_top
+                    and (c > or_high) and (c > vwap) and (c > ema20)
+                )
+                short_sig = (
+                    allow_short and or_valid and has_vol and strong_body and bear_bot
+                    and (c < or_low) and (c < vwap) and (c < ema20)
+                )
 
                 if long_sig:
                     pos = 1
                     entry_time = t_str
                     entry_price = c
                     raw_sl = min(or_mid - 0.75 * atr, l - 0.30 * atr)
-                    active_stop = min(raw_sl, entry_price - 0.75 * atr) if use_eng_a else (or_low - 1.0 * atr)
+                    active_stop = min(raw_sl, entry_price - 0.75 * atr)
                     init_risk = max(entry_price - active_stop, 0.05)
                     tp1_price = entry_price + 1.0 * init_risk
                     tp2_price = entry_price + 2.5 * init_risk
@@ -393,7 +489,7 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
                     entry_time = t_str
                     entry_price = c
                     raw_sl = max(or_mid + 0.75 * atr, h + 0.30 * atr)
-                    active_stop = max(raw_sl, entry_price + 0.75 * atr) if use_eng_a else (or_high + 1.0 * atr)
+                    active_stop = max(raw_sl, entry_price + 0.75 * atr)
                     init_risk = max(active_stop - entry_price, 0.05)
                     tp1_price = entry_price - 1.0 * init_risk
                     tp2_price = entry_price - 2.5 * init_risk
@@ -414,13 +510,15 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
                 entry_price, per_share_gross, side_str, exchange, exit_reason, LIVE_START_CAPITAL_1X
             )
             trades.append({
-                "Date": str(trade_date),
-                "Month": str(trade_date)[:7],
+                "Date": date_str,
+                "Month": date_str[:7],
                 "Group": group_label,
                 "Ticker": f"{symbol}.{exchange}",
                 "Engine": engine_name,
                 "Side": side_str,
                 "Entry_Time": entry_time,
+                "RVOL_0930": round(rvol, 2),
+                "ADR14_Pct": round(adr14, 2),
                 "Entry_Price": round(entry_price, 2),
                 "Stop_Loss": round(active_stop, 2),
                 "Target_2.5R": round(tp2_price, 2),
@@ -436,14 +534,13 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str, group_label:
 
 
 # ==============================================================================
-# 5. EXACT ADAPTIVE CONVICTION SIZING & SLOT #1 TIE-BREAKER (FROM orvwb_bot.py)
+# 5. ADAPTIVE CONVICTION SIZING & LIVE RVOL SLOT #1 TIE-BREAKER
 # ==============================================================================
-def apply_adaptive_conviction_sizing(df: pd.DataFrame, rank_map: dict) -> pd.DataFrame:
+def apply_adaptive_conviction_sizing(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
 
     df = df.copy().sort_values(by=["Date", "Entry_Time", "Ticker"]).reset_index(drop=True)
-
     init_risk = (df["Target_2.5R"] - df["Entry_Price"]).abs() / 2.5
     per_share_gross = df["Result_R"] * init_risk
 
@@ -452,12 +549,8 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame, rank_map: dict) -> pd.Dat
         exch = "BSE" if ".BSE" in str(r["Ticker"]) else "NSE"
         base_1l_list.append(
             compute_real_trade_pnl(
-                float(r["Entry_Price"]),
-                float(per_share_gross.loc[idx]),
-                str(r["Side"]),
-                exch,
-                str(r["Status"]),
-                CAPITAL_PER_TRADE,
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]),
+                str(r["Side"]), exch, str(r["Status"]), CAPITAL_PER_TRADE,
             )
         )
     df["Base_1L_PnL"] = base_1l_list
@@ -474,8 +567,7 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame, rank_map: dict) -> pd.Dat
     )
     is_prime_time = df["Entry_Time"] <= "10:15"
 
-    same_side_cnt = []
-    opp_side_cnt = []
+    same_side_cnt, opp_side_cnt = [], []
     for idx, row in df.iterrows():
         sub = df[(df["Date"] == row["Date"]) & (df["Entry_Time"] <= row["Entry_Time"]) & (df.index != idx)]
         same_side_cnt.append(int((sub["Side"] == row["Side"]).sum()))
@@ -495,43 +587,35 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame, rank_map: dict) -> pd.Dat
     df["Conviction"] = scores.map(CONVICTION_LABEL_MAP)
     trade_cap = scores.map(CONVICTION_CAP_MAP)
 
-    net_adap_list = []
-    net_50k_list = []
+    net_adap_list, net_50k_list = [], []
     for idx, r in df.iterrows():
         exch = "BSE" if ".BSE" in str(r["Ticker"]) else "NSE"
         net_adap_list.append(
             compute_real_trade_pnl(
-                float(r["Entry_Price"]),
-                float(per_share_gross.loc[idx]),
-                str(r["Side"]),
-                exch,
-                str(r["Status"]),
-                float(trade_cap.loc[idx]),
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]),
+                str(r["Side"]), exch, str(r["Status"]), float(trade_cap.loc[idx]),
             )
         )
         net_50k_list.append(
             compute_real_trade_pnl(
-                float(r["Entry_Price"]),
-                float(per_share_gross.loc[idx]),
-                str(r["Side"]),
-                exch,
-                str(r["Status"]),
-                LIVE_START_CAPITAL_1X,
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]),
+                str(r["Side"]), exch, str(r["Status"]), LIVE_START_CAPITAL_1X,
             )
         )
 
     df["Net_PnL_INR"] = net_adap_list
     df["Net_PnL_50k_1x"] = net_50k_list
 
+    # Leading Tie-Breaker: Date -> Entry_Time -> Conviction Tier -> Highest 09:30 RVOL
     df["_Tier_Priority"] = df["Conviction"].map(TIER_PRIORITY_MAP).fillna(9)
-    df["_Screener_Rank"] = df["Ticker"].map(rank_map).fillna(999)
+    df["_RVOL_Desc"] = -df["RVOL_0930"].fillna(0.0)
     df = df.sort_values(
-        by=["Date", "Entry_Time", "_Tier_Priority", "_Screener_Rank", "Ticker"]
+        by=["Date", "Entry_Time", "_Tier_Priority", "_RVOL_Desc", "Ticker"]
     ).reset_index(drop=True)
 
     day_seq = df.groupby("Date").cumcount() + 1
     df["Net_PnL_Max1_50k"] = np.where(day_seq <= MAX_DAILY_TRADES_CAP, df["Net_PnL_50k_1x"], 0.0).round(2)
-    return df.drop(columns=["_Tier_Priority", "_Screener_Rank"])
+    return df.drop(columns=["_Tier_Priority", "_RVOL_Desc"])
 
 
 # ==============================================================================
@@ -569,13 +653,15 @@ def print_block(title: str, df_sized: pd.DataFrame):
     print(f"  Max 1/d @ ₹50k 1x      | Trades: {nc:3d} | WR: {wrc:5.1f}% | PF: {pfc:4.2f} | Net: ₹{totc:+10,.2f} | MaxDD: ₹{ddc:9,.2f}")
 
     print("\n  [Per-Stock Breakdown - ₹50k 1x]")
-    per_stock = df_sized.groupby(["Ticker", "Engine"]).agg(
+    per_stock = df_sized.groupby("Ticker").agg(
         Trades=("Net_PnL_50k_1x", "count"),
         WinRate=("Net_PnL_50k_1x", lambda s: round((s > 0).mean() * 100, 1)),
         Net_50k=("Net_PnL_50k_1x", "sum"),
         Avg_R=("Result_R", "mean"),
+        Avg_RVOL=("RVOL_0930", "mean"),
     ).sort_values("Net_50k", ascending=False)
     per_stock["Avg_R"] = per_stock["Avg_R"].round(2)
+    per_stock["Avg_RVOL"] = per_stock["Avg_RVOL"].round(2)
     per_stock["Net_50k"] = per_stock["Net_50k"].round(2)
     print(per_stock.to_string())
 
@@ -594,6 +680,7 @@ def print_block(title: str, df_sized: pd.DataFrame):
 def main():
     smart_api = get_angel_session()
     scrip_df = load_token_map()
+    nifty_regime = fetch_nifty_daily_regime(smart_api, scrip_df, LOOKBACK_DAYS)
 
     run_items = []
     if UNIVERSE_MODE in ("all", "watchlist_only"):
@@ -601,54 +688,43 @@ def main():
     if UNIVERSE_MODE in ("all", "oos_only"):
         run_items += [(item, "Group_B_OutOfSample") for item in GROUP_B_OOS]
 
-    rank_map = {
-        f"{item['symbol']}.{item['exchange']}": idx for idx, (item, _) in enumerate(run_items)
-    }
-
     raw_trades = []
     for item, grp in run_items:
         sym, exch = item["symbol"], item["exchange"]
         t_label = f"{sym}.{exch}"
         token = resolve_token(scrip_df, item)
         if not token:
-            print(f"[Skip] Token not found for {t_label}")
             continue
 
         print(f"Fetching {LOOKBACK_DAYS}d 5m data for {t_label} (token {token})...")
         candles = fetch_5m_candles_paginated(smart_api, exch, token, t_label, days_back=LOOKBACK_DAYS)
         if candles.empty:
-            print(f"  -> No candles returned for {t_label}")
             continue
 
-        sim_t = simulate_orvwb_v6(candles, sym, exch, grp)
-        print(f"  -> {len(candles)} bars ({candles.index.min().date()} to {candles.index.max().date()}) | {len(sim_t)} setups")
+        sim_t = simulate_orvwb_v62(candles, sym, exch, grp, nifty_regime)
+        print(f"  -> {len(candles)} bars | {len(sim_t)} v6.2 in-play setups")
         raw_trades.extend(sim_t)
 
     if not raw_trades:
-        print("No trades generated across selected universe.")
+        print("No trades generated with current v6.2 filters.")
         return
 
     raw_df = pd.DataFrame(raw_trades)
 
-    # Score Group A and Group B independently so breadth/Slot #1 stay isolated
     if (raw_df["Group"] == "Group_A_Watchlist").any():
-        grp_a_df = apply_adaptive_conviction_sizing(
-            raw_df[raw_df["Group"] == "Group_A_Watchlist"], rank_map
-        )
-        print_block("GROUP A: 9 ACTIVE WATCHLIST (ISOLATED 1-YR)", grp_a_df)
-        grp_a_df.to_csv("ORVWB_v6_1Yr_GroupA_Watchlist.csv", index=False)
+        grp_a = apply_adaptive_conviction_sizing(raw_df[raw_df["Group"] == "Group_A_Watchlist"])
+        print_block("v6.2 GROUP A: 9 WATCHLIST (RVOL + ADR + NIFTY)", grp_a)
+        grp_a.to_csv("ORVWB_v6_1Yr_GroupA_Watchlist.csv", index=False)
 
     if (raw_df["Group"] == "Group_B_OutOfSample").any():
-        grp_b_df = apply_adaptive_conviction_sizing(
-            raw_df[raw_df["Group"] == "Group_B_OutOfSample"], rank_map
-        )
-        print_block("GROUP B: 6 OUT-OF-SAMPLE STRESS TEST (ISOLATED 1-YR)", grp_b_df)
-        grp_b_df.to_csv("ORVWB_v6_1Yr_GroupB_OOS.csv", index=False)
+        grp_b = apply_adaptive_conviction_sizing(raw_df[raw_df["Group"] == "Group_B_OutOfSample"])
+        print_block("v6.2 GROUP B: 6 OUT-OF-SAMPLE (RVOL + ADR + NIFTY)", grp_b)
+        grp_b.to_csv("ORVWB_v6_1Yr_GroupB_OOS.csv", index=False)
 
-    combined_df = apply_adaptive_conviction_sizing(raw_df, rank_map)
-    print_block("COMBINED 15-STOCK UNIVERSE (1-YR)", combined_df)
-    combined_df.to_csv("ORVWB_v6_1Yr_Backtest_Ledger.csv", index=False)
-    print("\nSaved CSVs: ORVWB_v6_1Yr_Backtest_Ledger.csv (plus isolated Group A/B ledgers).")
+    combined = apply_adaptive_conviction_sizing(raw_df)
+    print_block("v6.2 COMBINED 15-STOCK UNIVERSE (1-YR)", combined)
+    combined.to_csv("ORVWB_v6_1Yr_Backtest_Ledger.csv", index=False)
+    print("\nSaved v6.2 CSVs: ORVWB_v6_1Yr_*.csv")
 
 
 if __name__ == "__main__":
