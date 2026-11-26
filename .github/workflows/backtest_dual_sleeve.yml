@@ -1,0 +1,54 @@
+name: Backtest Dual-Sleeve Vol-Targeted Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Backtest lookback years (excluding 1yr indicator warmup)"
+        required: false
+        default: "5"
+      capital:
+        description: "Starting capital (INR)"
+        required: false
+        default: "500000"
+      target_vol:
+        description: "Target annualized portfolio volatility (e.g. 0.14 = 14%)"
+        required: false
+        default: "0.14"
+      cost_bps:
+        description: "All-in transaction cost per side in bps (STT + fees + slippage)"
+        required: false
+        default: "22"
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance
+
+      - name: Run Dual-Sleeve Backtest
+        run: |
+          python backtest_dual_sleeve.py \
+            --years "${{ github.event.inputs.years }}" \
+            --capital "${{ github.event.inputs.capital }}" \
+            --target-vol "${{ github.event.inputs.target_vol }}" \
+            --cost-bps "${{ github.event.inputs.cost_bps }}"
+
+      - name: Upload Backtest Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dual-sleeve-backtest-results
+          path: |
+            dual_sleeve_equity.csv
+            dual_sleeve_trades.csv
