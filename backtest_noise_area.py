@@ -3,34 +3,28 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-# Optional direct hook into your existing backtest_validator.py
-try:
-    import backtest_validator as bv
-    HAS_VALIDATOR = True
-except ImportError:
-    HAS_VALIDATOR = False
+import backtest_validator as bv
 
 # --- Defaults ---
 CACHE_DIR = Path("data_cache")
 INTERVAL = "FIFTEEN_MINUTE"
-INITIAL_CAPITAL = 500_000.0
 
-# NSE 15-min candle timestamps: 09:15 (09:15-09:30) ... 15:00 (15:00-15:15)
 MIN_BARS_PER_SESSION = 20     # Filters out Muhurat / half-day sessions
 ENTRY_START = "09:45"
 ENTRY_END = "14:45"
-SQUARE_OFF_BAR = "15:00"      # Exits at 15:00 bar open (15:00 IST), before MIS auto-square-off
+SQUARE_OFF_BAR = "15:00"      # Hard exit at 15:00 bar open (before MIS auto-square-off)
 
 TARGET_DAILY_VOL = 0.01       # 1% daily vol target per stock slot
 MAX_LEVERAGE_PER_SLOT = 1.0   # 1.0x unlevered cash equity baseline
+BASE_COST_BPS = 8.0           # 8 bps RT (~4 bps/side: STT + fees + slippage)
 
 
 @dataclass
 class SimConfig:
     lookback_days: int = 14
     band_k: float = 1.0
-    round_trip_cost_bps: float = 8.0   # 8 bps RT (~4 bps/side: STT + fees + slippage)
-    delay_bars: int = 0                # 0 = next bar open (t+1); 1 = delayed open (t+2)
+    round_trip_cost_bps: float = BASE_COST_BPS
+    delay_bars: int = 0       # 0 = next bar open (t+1); 1 = delayed open (t+2)
     allow_long: bool = True
     allow_short: bool = True
     max_trades_per_day_per_stock: int = 2
@@ -49,7 +43,6 @@ def load_cached_data() -> dict[str, pd.DataFrame]:
         df["date"] = df["timestamp"].dt.date
         df["slot"] = df["timestamp"].dt.strftime("%H:%M")
 
-        # Keep only normal full trading sessions
         bar_counts = df.groupby("date")["timestamp"].transform("count")
         df = df[bar_counts >= MIN_BARS_PER_SESSION].reset_index(drop=True)
         if not df.empty:
@@ -63,7 +56,6 @@ def prepare_symbol_features(df: pd.DataFrame, lookback_days: int) -> pd.DataFram
     """Computes strictly lagged Noise-Area sigma, prev close, daily vol, and intraday VWAP."""
     df = df.copy()
 
-    # Session open & previous session close (lagged by 1 full day)
     daily = (
         df.groupby("date")
         .agg(day_open=("open", "first"), day_close=("close", "last"))
@@ -71,14 +63,11 @@ def prepare_symbol_features(df: pd.DataFrame, lookback_days: int) -> pd.DataFram
     )
     daily["prev_close"] = daily["day_close"].shift(1)
     daily["daily_ret"] = daily["day_close"].pct_change()
-    # Realized daily volatility lagged by 1 day for position sizing
     daily["realized_vol"] = (
         daily["daily_ret"].rolling(lookback_days, min_periods=lookback_days).std().shift(1)
     )
 
     df = df.merge(daily[["day_open", "prev_close", "realized_vol"]], on="date", how="left")
-
-    # Absolute return from today's open at each HH:MM slot
     df["abs_move_from_open"] = (df["close"] / df["day_open"] - 1.0).abs()
 
     # Rolling lookback-session average per exact HH:MM slot, strictly shifted by 1 session
@@ -87,7 +76,6 @@ def prepare_symbol_features(df: pd.DataFrame, lookback_days: int) -> pd.DataFram
         .transform(lambda s: s.rolling(lookback_days, min_periods=lookback_days).mean().shift(1))
     )
 
-    # Session cumulative VWAP
     typical = (df["high"] + df["low"] + df["close"]) / 3.0
     pv = typical * df["volume"]
     cum_pv = pv.groupby(df["date"]).cumsum()
@@ -107,21 +95,18 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
         if day_df["prev_close"].isna().any() or day_df["realized_vol"].isna().any():
             continue
 
-        day_open = day_df["day_open"].iloc[0]
-        prev_close = day_df["prev_close"].iloc[0]
+        day_open = float(day_df["day_open"].iloc[0])
+        prev_close = float(day_df["prev_close"].iloc[0])
         rvol_daily = max(float(day_df["realized_vol"].iloc[0]), 0.005)
         weight = min(MAX_LEVERAGE_PER_SLOT, TARGET_DAILY_VOL / rvol_daily)
 
         upper_anchor = max(day_open, prev_close)
         lower_anchor = min(day_open, prev_close)
 
-        pos = 0                # +1 long, -1 short, 0 flat
+        pos = 0
         entry_price = 0.0
         entry_time = None
         trades_today = 0
-
-        # Pending order queue: (exec_index, action, side)
-        # action in {"ENTER", "EXIT"}
         pending = None
         n_bars = len(day_df)
 
@@ -129,7 +114,7 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
             row = day_df.iloc[i]
             slot = row["slot"]
 
-            # 1. Execute any pending order scheduled for this bar's open
+            # 1. Execute pending order at bar open
             if pending is not None and i == pending[0]:
                 _, action, side = pending
                 pending = None
@@ -141,7 +126,6 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
                     trades_today += 1
                 elif action == "EXIT" and pos != 0:
                     exit_price = fill_open * (1.0 - half_cost * pos)
-                    gross_ret = pos * (fill_open / (entry_price / (1.0 + half_cost * pos)) - 1.0)
                     net_ret = pos * (exit_price / entry_price - 1.0)
                     trades.append({
                         "symbol": sym,
@@ -152,20 +136,18 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
                         "entry_price": entry_price,
                         "exit_price": exit_price,
                         "weight": weight,
-                        "gross_ret": gross_ret,
                         "net_ret": net_ret,
+                        "r_mult": net_ret / rvol_daily,
                         "weighted_ret": net_ret * weight,
                         "exit_reason": "TRAILING_STOP",
                     })
                     pos = 0
 
-            # 2. Hard EOD square-off at SQUARE_OFF_BAR open (15:00 IST)
+            # 2. Hard EOD square-off at SQUARE_OFF_BAR open
             if slot >= SQUARE_OFF_BAR:
                 if pos != 0:
                     fill_open = float(row["open"])
                     exit_price = fill_open * (1.0 - half_cost * pos)
-                    raw_entry = entry_price / (1.0 + half_cost * pos)
-                    gross_ret = pos * (fill_open / raw_entry - 1.0)
                     net_ret = pos * (exit_price / entry_price - 1.0)
                     trades.append({
                         "symbol": sym,
@@ -176,8 +158,8 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
                         "entry_price": entry_price,
                         "exit_price": exit_price,
                         "weight": weight,
-                        "gross_ret": gross_ret,
                         "net_ret": net_ret,
+                        "r_mult": net_ret / rvol_daily,
                         "weighted_ret": net_ret * weight,
                         "exit_reason": "EOD_FLAT",
                     })
@@ -217,6 +199,40 @@ def simulate_symbol(sym: str, df: pd.DataFrame, cfg: SimConfig) -> pd.DataFrame:
     return pd.DataFrame(trades)
 
 
+def compute_metrics(daily_ret: pd.Series, trades_df: pd.DataFrame) -> dict:
+    if daily_ret.empty or daily_ret.std(ddof=1) <= 1e-12:
+        return {
+            "trades": 0, "cagr_pct": 0.0, "daily_sr": 0.0,
+            "ann_sharpe": 0.0, "max_dd_pct": 0.0, "win_rate_pct": 0.0, "pf": 0.0,
+        }
+
+    equity = (1.0 + daily_ret).cumprod()
+    n_years = max(len(daily_ret) / 252.0, 1e-6)
+    cagr = (equity.iloc[-1] ** (1.0 / n_years) - 1.0) * 100.0
+    daily_sr = float(daily_ret.mean() / daily_ret.std(ddof=1))
+    ann_sharpe = daily_sr * np.sqrt(252.0)
+    dd = (equity / equity.cummax() - 1.0).min() * 100.0
+
+    if not trades_df.empty:
+        r_vals = trades_df["r_mult"].to_numpy(dtype=float)
+        wins = r_vals[r_vals > 0].sum()
+        losses = -r_vals[r_vals < 0].sum()
+        win_rate = (r_vals > 0).mean() * 100.0
+        pf = float(wins / losses) if losses > 1e-12 else (float("inf") if wins > 0 else 0.0)
+    else:
+        win_rate, pf = 0.0, 0.0
+
+    return {
+        "trades": len(trades_df),
+        "cagr_pct": round(float(cagr), 2),
+        "daily_sr": daily_sr,
+        "ann_sharpe": round(float(ann_sharpe), 3),
+        "max_dd_pct": round(float(dd), 2),
+        "win_rate_pct": round(float(win_rate), 2),
+        "pf": round(float(pf), 3),
+    }
+
+
 def run_portfolio_backtest(
     raw_data: dict[str, pd.DataFrame], cfg: SimConfig
 ) -> tuple[pd.DataFrame, pd.Series, dict]:
@@ -234,7 +250,6 @@ def run_portfolio_backtest(
     daily_ret = pd.Series(0.0, index=pd.to_datetime(all_dates))
 
     if not trades_df.empty:
-        # Equal capital slot allocation across the basket (1 / N_slots per stock)
         grouped = trades_df.groupby(pd.to_datetime(trades_df["date"]))["weighted_ret"].sum() / n_slots
         daily_ret.loc[grouped.index] = grouped
 
@@ -242,32 +257,38 @@ def run_portfolio_backtest(
     return trades_df, daily_ret, metrics
 
 
-def compute_metrics(daily_ret: pd.Series, trades_df: pd.DataFrame) -> dict:
-    if daily_ret.empty or daily_ret.std() == 0:
-        return {"trades": 0, "cagr_pct": 0.0, "sharpe": 0.0, "max_dd_pct": 0.0, "win_rate_pct": 0.0, "pf": 0.0}
+def run_noise_canary_check(raw_data: dict[str, pd.DataFrame], cfg: SimConfig) -> dict:
+    """
+    Runs bv.run_noise_canary on the longest-history stock in the cache.
+    Rebuilds timestamp/date/slot from the preserved DatetimeIndex.
+    """
+    ref_sym = max(raw_data, key=lambda s: len(raw_data[s]))
+    ref_df = raw_data[ref_sym].set_index("timestamp")[["open", "high", "low", "close", "volume"]]
 
-    equity = (1.0 + daily_ret).cumprod()
-    n_years = max(len(daily_ret) / 252.0, 1e-6)
-    cagr = (equity.iloc[-1] ** (1.0 / n_years) - 1.0) * 100.0
-    sharpe = (daily_ret.mean() / daily_ret.std()) * np.sqrt(252.0)
-    dd = (equity / equity.cummax() - 1.0).min() * 100.0
+    def strategy_pf_fn(noise_df: pd.DataFrame) -> float:
+        df = noise_df.copy()
+        df["timestamp"] = df.index
+        df = df.reset_index(drop=True)
+        df["date"] = pd.to_datetime(df["timestamp"]).dt.date
+        df["slot"] = pd.to_datetime(df["timestamp"]).dt.strftime("%H:%M")
 
-    if not trades_df.empty:
-        wins = trades_df[trades_df["net_ret"] > 0]["net_ret"]
-        losses = trades_df[trades_df["net_ret"] <= 0]["net_ret"]
-        win_rate = (len(wins) / len(trades_df)) * 100.0
-        pf = wins.sum() / abs(losses.sum()) if losses.sum() != 0 else np.inf
-    else:
-        win_rate, pf = 0.0, 0.0
+        feat = prepare_symbol_features(df, cfg.lookback_days)
+        t_df = simulate_symbol("NOISE", feat, cfg)
+        if t_df.empty:
+            return 0.0
+        r_vals = t_df["r_mult"].to_numpy(dtype=float)
+        wins = float(r_vals[r_vals > 0].sum())
+        losses = float(-r_vals[r_vals < 0].sum())
+        return wins / losses if losses > 1e-12 else 0.0
 
-    return {
-        "trades": len(trades_df),
-        "cagr_pct": round(float(cagr), 2),
-        "sharpe": round(float(sharpe), 3),
-        "max_dd_pct": round(float(dd), 2),
-        "win_rate_pct": round(float(win_rate), 2),
-        "pf": round(float(pf), 2),
-    }
+    print(f"\n[CANARY] Running 20 zero-drift GBM noise runs using {ref_sym} structure...")
+    return bv.run_noise_canary(
+        real_df=ref_df,
+        strategy_pf_fn=strategy_pf_fn,
+        n_runs=20,
+        max_allowed_pf=1.05,
+        base_seed=100,
+    )
 
 
 def main() -> None:
@@ -275,48 +296,47 @@ def main() -> None:
     print(f"[DATA] Loaded {len(raw_data)} cached symbols from {CACHE_DIR}/")
 
     # 1. Baseline Run (14d lookback, k=1.0, 8 bps RT, t+1 open)
-    base_cfg = SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=8.0, delay_bars=0)
+    base_cfg = SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=BASE_COST_BPS, delay_bars=0)
     base_trades, base_daily, base_m = run_portfolio_backtest(raw_data, base_cfg)
     print("\n=== BASELINE (14d, k=1.0, 8 bps RT, t+1 open) ===")
     print(base_m)
 
-    # 2. Cost Stress Sweep (6, 8, 12 bps RT)
-    print("\n=== COST STRESS SWEEP ===")
-    cost_results = {}
-    for bps in (6.0, 8.0, 12.0):
-        _, d_ret, m = run_portfolio_backtest(
-            raw_data, SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=bps)
-        )
-        cost_results[bps] = (d_ret, m)
-        print(f"  {bps:4.1f} bps RT -> {m}")
-
-    # 3. Execution Delay Stress (t+2 open)
-    print("\n=== EXECUTION DELAY STRESS (+1 bar / t+2 open) ===")
-    _, delay_daily, delay_m = run_portfolio_backtest(
-        raw_data, SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=8.0, delay_bars=1)
+    # 2. 2x Friction Stress (16 bps RT)
+    cost2x_trades, _, cost2x_m = run_portfolio_backtest(
+        raw_data, SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=BASE_COST_BPS * 2.0)
     )
-    print(f"  Delay +1 bar -> {delay_m}")
+    print(f"\n=== 2x FRICTION STRESS ({BASE_COST_BPS * 2.0:.1f} bps RT) ===")
+    print(cost2x_m)
 
-    # 4. Parameter Plateau Grid (lookback x band_k)
-    print("\n=== PARAMETER PLATEAU (Sharpe / PF @ 8 bps RT) ===")
-    neighbor_sharpes = []
+    # 3. 1-Bar Entry Delay Stress (t+2 open)
+    delay_trades, _, delay_m = run_portfolio_backtest(
+        raw_data, SimConfig(lookback_days=14, band_k=1.0, round_trip_cost_bps=BASE_COST_BPS, delay_bars=1)
+    )
+    print("\n=== 1-BAR DELAY STRESS (t+2 open) ===")
+    print(delay_m)
+
+    # 4. Parameter Plateau Grid (3 lookbacks x 3 band_k = 9 trials)
+    print("\n=== PARAMETER PLATEAU (8 bps RT) ===")
+    trial_daily_sharpes = []
+    neighbor_pfs = []
     for lb in (10, 14, 20):
         row_str = []
         for k in (1.0, 1.25, 1.5):
             _, _, m = run_portfolio_backtest(
-                raw_data, SimConfig(lookback_days=lb, band_k=k, round_trip_cost_bps=8.0)
+                raw_data, SimConfig(lookback_days=lb, band_k=k, round_trip_cost_bps=BASE_COST_BPS)
             )
-            neighbor_sharpes.append(m["sharpe"])
-            row_str.append(f"k={k}: Sh={m['sharpe']:.2f} (PF={m['pf']:.2f}, N={m['trades']})")
+            trial_daily_sharpes.append(m["daily_sr"])
+            neighbor_pfs.append(m["pf"])
+            row_str.append(f"k={k}: AnnSR={m['ann_sharpe']:.2f}, PF={m['pf']:.2f}, N={m['trades']}")
         print(f"  LB={lb:2d} | " + " | ".join(row_str))
 
     # 5. Long vs Short & Annual Breakdown
     if not base_trades.empty:
         print("\n=== LONG VS SHORT SPLIT (Baseline) ===")
         for side, grp in base_trades.groupby("side"):
-            wr = (grp["net_ret"] > 0).mean() * 100
-            avg_bps = grp["net_ret"].mean() * 10_000
-            print(f"  {side:5s}: N={len(grp):4d} | WinRate={wr:5.1f}% | AvgNet={avg_bps:+6.2f} bps")
+            wr = (grp["r_mult"] > 0).mean() * 100
+            exp_r = grp["r_mult"].mean()
+            print(f"  {side:5s}: N={len(grp):4d} | WinRate={wr:5.1f}% | Exp={exp_r:+.3f}R")
 
         print("\n=== ANNUAL RETURNS (Baseline) ===")
         annual = base_daily.groupby(base_daily.index.year).apply(lambda r: ((1 + r).prod() - 1) * 100)
@@ -325,24 +345,23 @@ def main() -> None:
 
         base_trades.to_csv("noise_area_baseline_trades.csv", index=False)
 
-    # 6. Wire into backtest_validator.py
-    if HAS_VALIDATOR:
-        print("\n=== RUNNING backtest_validator.py AUDIT ===")
-        try:
-            # Adjust keyword names if your backtest_validator.py signature differs
-            report = bv.audit_strategy(
-                returns=base_daily,
-                cost_stressed_returns=cost_results[12.0][0],
-                delayed_returns=delay_daily,
-                neighbor_sharpes=neighbor_sharpes,
-                n_trials=9,  # 3 lookbacks x 3 band_k values tested above
-            )
-            print(report)
-        except TypeError as exc:
-            print(f"[VALIDATOR SIGNATURE NOTE] Match your audit_strategy() args: {exc}")
-            print("Available variables ready to pass: base_daily, cost_results[12.0][0], delay_daily, neighbor_sharpes")
-    else:
-        print("\n[INFO] backtest_validator.py not found in working dir — standalone audit printed above.")
+    # 6. Noise Canary (Zero-Drift GBM Lookahead Detector)
+    canary_res = run_noise_canary_check(raw_data, base_cfg)
+
+    # 7. Exact backtest_validator.py Kill-Switch Audit
+    bv.audit_strategy(
+        trade_r=base_trades["r_mult"].to_numpy() if not base_trades.empty else [],
+        period_returns=base_daily.to_numpy(),
+        trial_sharpes=trial_daily_sharpes,
+        n_effective_trials=len(trial_daily_sharpes),
+        periods_per_year=252,
+        remove_top_k=3,
+        trade_r_2x_cost=cost2x_trades["r_mult"].to_numpy() if not cost2x_trades.empty else [],
+        trade_r_1bar_delay=delay_trades["r_mult"].to_numpy() if not delay_trades.empty else [],
+        neighbor_pfs=neighbor_pfs,
+        canary_result=canary_res,
+        print_report=True,
+    )
 
 
 if __name__ == "__main__":
