@@ -16,9 +16,9 @@ CACHE_DIR = "data_cache_5m"
 
 TOTAL_DAYS = 730            # ~2 calendar years (~490 NSE trading days)
 CHUNK_DAYS = 95             # 8 chunks per symbol (safely under 100d FIVE_MINUTE cap)
-SLEEP_SEC = 2.0             # Polite pacing (30 req/min max, well under 120/min cap)
-MAX_FETCH_MINUTES = 18.0    # Graceful stop well before 30m GitHub Actions timeout
-MAX_CONSEC_THROTTLES = 4    # Abort fetch early on sustained SmartAPI AB1021/403 block
+SLEEP_SEC = 4.0             # Cuts request rate in half (15 req/min) to avoid 403 bursts
+MAX_FETCH_MINUTES = 18.0    # Graceful stop well before 25m GitHub Actions timeout
+MAX_CONSEC_THROTTLES = 6    # Gives SmartAPI more room to recover before checkpointing
 MIN_COMPLETE_BARS = 28000   # ~370+ trading days required to accept & cache a 2yr file
 
 RVOL_WINDOW = 20            # 20-day prior baseline (matches live orvwb_bot.py)
