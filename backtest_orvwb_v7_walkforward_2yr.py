@@ -9,19 +9,24 @@ import pyotp
 from SmartApi import SmartConnect
 
 # ==============================================================================
-# 1. CONFIGURATION (2-YR WALK-FORWARD SCREENER + RVOL + FRICTION AUDIT)
+# 1. CONFIGURATION (2-YR WALK-FORWARD SCREENER + RVOL + CACHE-RESUMABLE FETCHER)
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
+CACHE_DIR = "data_cache_5m"
 
 TOTAL_DAYS = 730            # ~2 calendar years (~490 NSE trading days)
-CHUNK_DAYS = 90             # Under SmartAPI's 100-day FIVE_MINUTE limit
-SLEEP_SEC = 1.6             # Conservative pacing (< 40 req/min, well under 120/min cap)
+CHUNK_DAYS = 95             # 8 chunks per symbol (safely under 100d FIVE_MINUTE cap)
+SLEEP_SEC = 2.0             # Polite pacing (30 req/min max, well under 120/min cap)
+MAX_FETCH_MINUTES = 18.0    # Graceful stop well before 30m GitHub Actions timeout
+MAX_CONSEC_THROTTLES = 4    # Abort fetch early on sustained SmartAPI AB1021/403 block
+MIN_COMPLETE_BARS = 28000   # ~370+ trading days required to accept & cache a 2yr file
+
 RVOL_WINDOW = 20            # 20-day prior baseline (matches live orvwb_bot.py)
 MIN_RVOL_0930 = 1.25
 MIN_SHARE_PRICE = 100.0
 SPLIT_GAP_GUARD = 0.25      # Skip stock-day if overnight gap > 25%
 
-# Walk-Forward Screener Settings (zero lookahead: uses strictly prior 90 calendar days)
+# Walk-Forward Screener Settings (zero lookahead: strictly prior 90 calendar days)
 SCREENER_LOOKBACK_DAYS = 90
 SCREENER_TOP_K = 10         # Top 10 stocks by Composite_Score each month
 DAILY_TOP_RVOL = 6          # Daily Top 6 by 09:30 RVOL from the active basket
@@ -30,7 +35,6 @@ CAPITAL_50K = 50000.0
 SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
 
 # 25 High-Beta Liquid NSE F&O Stocks (matches Screener PASS leaders + sector balance)
-# ~208 SmartAPI calls total (~6-8 min runtime; run after 15:30 IST or on weekends)
 UNIVERSE_25 = [
     # Screener Leaders & Capital Markets / NBFCs (9)
     "MCX", "CDSL", "BSE", "POLICYBZR", "LAURUSLABS",
@@ -44,6 +48,10 @@ UNIVERSE_25 = [
 ]
 
 NIFTY_TOKEN = "99926000"    # Angel One SmartAPI NSE Nifty 50 Index token
+
+
+class ThrottleAbort(Exception):
+    """Raised when SmartAPI enters sustained AB1021 / HTTP 403 throttling."""
 
 
 # ==============================================================================
@@ -94,8 +102,33 @@ def compute_net_pnl_50k(
 
 
 # ==============================================================================
-# 3. SMARTAPI AUTH, TOKEN LOOKUP & ANTI-AB1021 PAGINATED FETCHER
+# 3. CACHE HELPERS, SMARTAPI AUTH & RESUMABLE PAGINATED FETCHER
 # ==============================================================================
+def cache_path(label: str) -> str:
+    return os.path.join(CACHE_DIR, f"{label}_5m.csv.gz")
+
+
+def load_cached_df(label: str) -> pd.DataFrame:
+    path = cache_path(label)
+    if not os.path.exists(path):
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path, compression="gzip", parse_dates=["Timestamp"])
+        df = df.set_index("Timestamp").sort_index()
+        if len(df) >= MIN_COMPLETE_BARS:
+            return df
+    except Exception as e:
+        print(f"  [Cache Warn] Could not read {path}: {e}")
+    return pd.DataFrame()
+
+
+def save_cached_df(label: str, df: pd.DataFrame):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    out = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+    out.index.name = "Timestamp"
+    out.to_csv(cache_path(label), compression="gzip")
+
+
 def load_token_map() -> dict:
     urls = [
         "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
@@ -147,6 +180,8 @@ def fetch_5m_paginated(
     exchange: str,
     token: str,
     label: str,
+    start_wall: float,
+    throttle_state: dict,
     total_days: int = TOTAL_DAYS,
     chunk_days: int = CHUNK_DAYS,
 ) -> pd.DataFrame:
@@ -156,9 +191,12 @@ def fetch_5m_paginated(
     frames = []
     cur_start = start_dt
     chunk_idx = 0
-    backoff_schedule = [10.0, 25.0, 45.0]
+    backoff_schedule = [12.0, 25.0]
 
     while cur_start < end_dt:
+        if (time.time() - start_wall) / 60.0 >= MAX_FETCH_MINUTES:
+            raise ThrottleAbort(f"Reached {MAX_FETCH_MINUTES:.0f}m safety budget before {label} chunk {chunk_idx + 1}.")
+
         cur_end = min(cur_start + timedelta(days=chunk_days), end_dt)
         chunk_idx += 1
         params = {
@@ -170,7 +208,9 @@ def fetch_5m_paginated(
         }
 
         got_chunk = False
-        for attempt in range(4):
+        for attempt in range(3):
+            if (time.time() - start_wall) / 60.0 >= MAX_FETCH_MINUTES:
+                raise ThrottleAbort(f"Reached {MAX_FETCH_MINUTES:.0f}m safety budget.")
             try:
                 time.sleep(SLEEP_SEC)
                 res = smart_api.getCandleData(params)
@@ -179,22 +219,43 @@ def fetch_5m_paginated(
                         res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"]
                     )
                     frames.append(cdf)
+                    throttle_state["consec"] = 0
                     got_chunk = True
                     break
-                err_code = (res or {}).get("errorcode") or (res or {}).get("errorCode") or ""
-                if err_code in ("AB1021", "AB1004", "AB2001") and attempt < 3:
-                    wait_s = backoff_schedule[attempt]
-                    print(f"  [Throttle {err_code}] {label} chunk {chunk_idx} -> cooling {wait_s:.0f}s...")
-                    time.sleep(wait_s)
+
+                err_code = str((res or {}).get("errorcode") or (res or {}).get("errorCode") or "")
+                err_msg = str((res or {}).get("message") or "")
+                is_throttle = (
+                    err_code in ("AB1021", "AB1004", "AB2001")
+                    or "too many" in err_msg.lower()
+                    or "exceeding access rate" in err_msg.lower()
+                )
+                if is_throttle:
+                    throttle_state["consec"] += 1
+                    if throttle_state["consec"] >= MAX_CONSEC_THROTTLES:
+                        raise ThrottleAbort(f"Sustained SmartAPI throttle ({err_code or err_msg}) on {label} chunk {chunk_idx}.")
+                    if attempt < 2:
+                        wait_s = backoff_schedule[attempt]
+                        print(f"  [Throttle {err_code}] {label} chunk {chunk_idx} -> wait {wait_s:.0f}s...")
+                        time.sleep(wait_s)
                 else:
-                    time.sleep(3.0)
+                    time.sleep(2.5)
+            except ThrottleAbort:
+                raise
             except Exception as e:
-                wait_s = backoff_schedule[min(attempt, 2)]
-                print(f"  [Warn] {label} chunk {chunk_idx} try {attempt + 1}: {e} -> wait {wait_s:.0f}s")
-                time.sleep(wait_s)
+                e_str = str(e).lower()
+                if "exceeding access rate" in e_str or "too many" in e_str or "403" in e_str:
+                    throttle_state["consec"] += 1
+                    if throttle_state["consec"] >= MAX_CONSEC_THROTTLES:
+                        raise ThrottleAbort(f"Sustained SmartAPI 403/rate-limit on {label} chunk {chunk_idx}.")
+                if attempt < 2:
+                    wait_s = backoff_schedule[attempt]
+                    print(f"  [Warn] {label} chunk {chunk_idx} try {attempt + 1}: {e} -> wait {wait_s:.0f}s")
+                    time.sleep(wait_s)
 
         if not got_chunk:
-            print(f"  [Skip] {label} chunk {chunk_idx} ({cur_start.strftime('%Y-%m-%d')}..{cur_end.strftime('%Y-%m-%d')}) empty.")
+            print(f"  [Incomplete] {label} chunk {chunk_idx} missed; skipping cache save for this symbol.")
+            return pd.DataFrame()
 
         cur_start = cur_end + timedelta(days=1)
 
@@ -487,11 +548,6 @@ def build_monthly_walkforward_baskets(
     top_k: int = SCREENER_TOP_K,
     require_quality_gate: bool = True,
 ) -> dict:
-    """
-    On the 1st of every calendar month M, ranks all stocks using ONLY trades strictly
-    in the prior 90 calendar days (ending < month M) via your exact Composite_Score formula:
-      Composite_Score = 0.44 * PnL_30d + 0.48 * PnL_45d + 0.50 * PnL_90d
-    """
     if raw_trades.empty:
         return {}
 
@@ -571,7 +627,7 @@ def filter_trades_by_strategy(
 
 
 # ==============================================================================
-# 6. METRICS, STABILITY & OUTLIER REPORTING
+# 6. METRICS, STABILITY & MAIN RUNNER WITH CACHE CHECKPOINTING
 # ==============================================================================
 def calc_stats(df: pd.DataFrame, pnl_col: str = "Net_PnL_50k") -> dict:
     if df.empty:
@@ -603,47 +659,90 @@ def pick_max_n(df: pd.DataFrame, max_n: int = 1) -> pd.DataFrame:
 
 
 def main():
-    print("=== 2-Year SmartAPI Walk-Forward Audit: Monthly Screener + RVOL + ORVWB v7 ===")
-    eq_token_map = load_token_map()
-    smart_api = get_angel_session()
+    print("=== 2-Year SmartAPI Walk-Forward Audit (Cache-Resumable): Screener + RVOL + ORVWB v7 ===")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    start_wall = time.time()
+    throttle_state = {"consec": 0}
 
-    print("\nFetching Nifty 50 (token 99926000) 2-year 5m history...")
-    nifty_raw = fetch_5m_paginated(smart_api, "NSE", NIFTY_TOKEN, "NIFTY50")
-    if nifty_raw.empty:
-        raise RuntimeError("Failed to fetch Nifty 50 5m history from SmartAPI.")
+    nifty_raw = load_cached_df("NIFTY50")
+    cached_stocks = {sym: load_cached_df(sym) for sym in UNIVERSE_25}
+    missing_stocks = [sym for sym, df in cached_stocks.items() if df.empty]
+
+    print(
+        f"Cache check: NIFTY50={'HIT' if not nifty_raw.empty else 'MISS'} | "
+        f"Stocks cached={len(UNIVERSE_25) - len(missing_stocks)}/{len(UNIVERSE_25)}"
+    )
+
+    if nifty_raw.empty or missing_stocks:
+        eq_token_map = load_token_map()
+        smart_api = get_angel_session()
+
+        try:
+            if nifty_raw.empty:
+                print("\nFetching Nifty 50 (token 99926000) 2-year 5m history...")
+                nifty_raw = fetch_5m_paginated(
+                    smart_api, "NSE", NIFTY_TOKEN, "NIFTY50", start_wall, throttle_state
+                )
+                if len(nifty_raw) >= MIN_COMPLETE_BARS:
+                    save_cached_df("NIFTY50", nifty_raw)
+                    print(f"  [Saved Cache] NIFTY50: {len(nifty_raw)} bars")
+                else:
+                    print(f"  [Warn] NIFTY50 incomplete ({len(nifty_raw)} bars).")
+
+            for idx, sym in enumerate(missing_stocks, start=1):
+                tok = eq_token_map.get(f"{sym}-EQ")
+                if not tok:
+                    print(f"  [{idx:02d}/{len(missing_stocks)}] {sym}-EQ token not found; skipping.")
+                    continue
+                raw = fetch_5m_paginated(
+                    smart_api, "NSE", tok, sym, start_wall, throttle_state
+                )
+                if len(raw) >= MIN_COMPLETE_BARS:
+                    save_cached_df(sym, raw)
+                    cached_stocks[sym] = raw
+                    print(f"  [Saved Cache {idx:02d}/{len(missing_stocks)}] {sym}: {len(raw)} bars")
+                else:
+                    print(f"  [Warn {idx:02d}/{len(missing_stocks)}] {sym}: incomplete ({len(raw)} bars); will retry next run.")
+
+        except ThrottleAbort as ta:
+            done_cnt = sum(1 for df in cached_stocks.values() if not df.empty)
+            print("\n" + "=" * 74)
+            print(f"[GRACEFUL CHECKPOINT] {ta}")
+            print(f"Progress saved to cache: NIFTY50={'OK' if not nifty_raw.empty else 'PENDING'} | Stocks={done_cnt}/{len(UNIVERSE_25)}")
+            print("Wait 10-15 minutes for SmartAPI's rate-limit window to clear, then click 'Run workflow' again.")
+            print("The next run will resume from cache and ONLY fetch the remaining stocks!")
+            print("=" * 74)
+            return
+
+    ready_stocks = {sym: df for sym, df in cached_stocks.items() if not df.empty}
+    if nifty_raw.empty or len(ready_stocks) < 20:
+        print(f"\n[CHECKPOINT] Only {len(ready_stocks)}/{len(UNIVERSE_25)} stocks cached (NIFTY={'OK' if not nifty_raw.empty else 'MISSING'}).")
+        print("Re-run workflow in 10-15 minutes to download the remaining missing symbols from cache.")
+        return
+
+    print(f"\nAll data ready from cache! Running 2-Year Walk-Forward Simulation on {len(ready_stocks)} stocks...")
     nifty_5m = prepare_nifty_5m(nifty_raw)
     nifty_by_day = {d: g for d, g in nifty_5m.groupby("Date_str")}
-    print(f"Nifty 50 loaded: {len(nifty_5m)} bars across {len(nifty_by_day)} trading days.")
 
     stock_5m = {}
     stock_by_day = {}
-    for idx, sym in enumerate(UNIVERSE_25, start=1):
-        tok = eq_token_map.get(f"{sym}-EQ")
-        if not tok:
-            print(f"  [{idx:02d}/{len(UNIVERSE_25)}] {sym}-EQ token not found; skipping.")
-            continue
-        raw = fetch_5m_paginated(smart_api, "NSE", tok, sym)
-        if raw.empty or len(raw) < 1000:
-            print(f"  [{idx:02d}/{len(UNIVERSE_25)}] {sym}: insufficient bars ({len(raw)}); skipping.")
-            continue
+    for sym, raw in ready_stocks.items():
         ind_df = add_5m_indicators(raw)
         stock_5m[sym] = ind_df
         stock_by_day[sym] = {d: g for d, g in ind_df.groupby("Date_str")}
-        print(f"  [{idx:02d}/{len(UNIVERSE_25)}] {sym}: {len(ind_df)} bars ({len(stock_by_day[sym])} days)")
 
     rvol_table, split_days = build_rvol_and_gap_maps(stock_5m)
     all_dates = sorted(d for d in rvol_table.keys() if len(rvol_table[d]) >= 12)
     if len(all_dates) < 120:
         raise RuntimeError(f"Too few valid trading days ({len(all_dates)}).")
 
-    # Reserve first 90 calendar days strictly as initial Screener warmup -> pure OOS walk-forward
     first_dt = pd.Timestamp(all_dates[0])
     wf_start_str = (first_dt + pd.Timedelta(days=SCREENER_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     eval_dates = [d for d in all_dates if d >= wf_start_str]
     mid_idx = len(eval_dates) // 2
     split_date = eval_dates[mid_idx]
 
-    print(f"\nLoaded {len(stock_5m)}/{len(UNIVERSE_25)} stocks | Split-guard skips: {len(split_days)}")
+    print(f"Loaded {len(stock_5m)}/{len(UNIVERSE_25)} stocks | Split-guard skips: {len(split_days)}")
     print(f"Screener Warmup: {all_dates[0]} to {wf_start_str} | Walk-Forward OOS Window: {eval_dates[0]} to {eval_dates[-1]} ({len(eval_dates)} trading days)")
 
     print("\nPrecomputing rule engines across all stocks...")
