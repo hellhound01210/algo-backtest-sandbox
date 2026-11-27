@@ -6,7 +6,7 @@ on:
 jobs:
   run-orvwb-wf-2yr:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -22,7 +22,15 @@ jobs:
           pip install --upgrade pip
           pip install smartapi-python pyotp pandas numpy requests logzero websocket-client pycryptodome
 
-      - name: Run 2-Year Walk-Forward Screener + RVOL Audit
+      - name: Restore 5m SmartAPI Data Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data_cache_5m
+          key: smartapi-5m-2yr-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            smartapi-5m-2yr-
+
+      - name: Run Cache-Resumable 2-Year Walk-Forward Audit
         env:
           ANGEL_HIST_API_KEY: ${{ secrets.ANGEL_HIST_API_KEY }}
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
@@ -30,6 +38,13 @@ jobs:
           ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
         run: python backtest_orvwb_v7_walkforward_2yr.py
+
+      - name: Save 5m SmartAPI Data Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data_cache_5m
+          key: smartapi-5m-2yr-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Walk-Forward Ledgers
         if: always()
