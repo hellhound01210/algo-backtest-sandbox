@@ -1,0 +1,40 @@
+name: ORVWB v7 2-Year Walk-Forward Screener + RVOL Audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-orvwb-wf-2yr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp pandas numpy requests logzero websocket-client pycryptodome
+
+      - name: Run 2-Year Walk-Forward Screener + RVOL Audit
+        env:
+          ANGEL_HIST_API_KEY: ${{ secrets.ANGEL_HIST_API_KEY }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: python backtest_orvwb_v7_walkforward_2yr.py
+
+      - name: Upload Walk-Forward Ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orvwb-v7-walkforward-2yr-ledgers
+          path: Audit_WF2Yr_*.csv
+          if-no-files-found: warn
