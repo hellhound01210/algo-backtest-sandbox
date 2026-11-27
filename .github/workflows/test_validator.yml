@@ -1,0 +1,63 @@
+name: Test Backtest Validator
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install minimal dependencies
+        run: pip install numpy pandas
+
+      - name: Run validator smoke test
+        run: |
+          python - << 'EOF'
+          import numpy as np
+          import pandas as pd
+          from backtest_validator import (
+              gap_aware_exit,
+              generate_noise_ohlc,
+              audit_strategy,
+          )
+
+          # 1. Check gap-through stop logic
+          reason, px = gap_aware_exit("long", 95.0, 102.0, 94.0, stop=98.0, target=105.0)
+          assert reason == "GAP_STOP" and px < 95.0, f"Unexpected exit: {reason}, {px}"
+
+          # 2. Check zero-drift noise generator
+          idx = pd.date_range("2025-01-01", periods=50, freq="D")
+          base = np.linspace(100, 120, 50)
+          df = pd.DataFrame({
+              "open": base,
+              "high": base * 1.01,
+              "low": base * 0.99,
+              "close": base * 1.002,
+          }, index=idx)
+          noise = generate_noise_ohlc(df, seed=7)
+          assert len(noise) == 50 and (noise["high"] >= noise["low"]).all()
+
+          # 3. Check kill-switch audit report output
+          rng = np.random.default_rng(42)
+          fake_r = rng.normal(0.25, 1.0, size=60)
+          fake_daily = rng.normal(0.001, 0.01, size=252)
+          fake_trials = rng.normal(0.0, 0.04, size=50)
+
+          audit_strategy(
+              trade_r=fake_r,
+              period_returns=fake_daily,
+              trial_sharpes=fake_trials,
+              trade_r_2x_cost=fake_r - 0.05,
+              trade_r_1bar_delay=fake_r - 0.03,
+              neighbor_pfs=[1.2, 1.15, 1.3, 1.05, 0.95],
+          )
+          print("Validator smoke test passed.")
+          EOF
