@@ -1,0 +1,32 @@
+name: 7-Year 6-Gate Audit (EVSD & LPA + Mom Portfolio Synergy)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-evsd-lpa-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy
+
+      - name: Run 7-Year 6-Gate Audit
+        run: python backtest_evsd_lpa_audit.py
+
+      - name: Upload 7-Year Trade Ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evsd-lpa-7yr-audit-ledgers
+          path: Audit_7Yr_*.csv
+          if-no-files-found: warn
