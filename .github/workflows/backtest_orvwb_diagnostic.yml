@@ -1,0 +1,40 @@
+name: ORVWB 2-Year Forensic Diagnostic (Zero-Download Cache)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-orvwb-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install pandas numpy
+
+      - name: Restore Cached 2-Year 5m SmartAPI Data
+        uses: actions/cache/restore@v4
+        with:
+          path: data_cache_5m
+          key: smartapi-5m-2yr-diag
+          restore-keys: |
+            smartapi-5m-2yr-
+
+      - name: Run 2-Year Forensic Diagnostic
+        run: python backtest_orvwb_diagnostic.py
+
+      - name: Upload Diagnostic Ledgers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orvwb-2yr-diagnostic-ledgers
+          path: Diag_Max1_*.csv
+          if-no-files-found: warn
