@@ -36,10 +36,10 @@ jobs:
       - name: Run ORVWB_v6_Audit_Clean.py
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
-          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PASSWORD: ${{ secrets.ANGEL_PIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
-        run: python ORVWB_v6_Audit_Clean.py --source ${{ github.event.inputs.source }} --days ${{ github.event.inputs.days }}
+        run: python ORVWB_v6_Audit_Clean.py --source "${{ inputs.source }}" --days "${{ inputs.days }}"
 
       - name: Upload Clean Trade Ledgers
         if: always()
