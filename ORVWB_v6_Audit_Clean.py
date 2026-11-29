@@ -12,10 +12,10 @@ import yfinance as yf
 warnings.filterwarnings("ignore")
 
 # ==============================================================================
-# 1. CONFIGURATION (AUDIT-CLEAN ORVWB v6 — ALL 12 DISCREPANCIES CORRECTED)
+# 1. CONFIGURATION (AUDIT-CLEAN ORVWB v6 — ALL 12 + 7 AUDIT FIXES VERIFIED)
 # ==============================================================================
 INIT_CAPITAL = 50000.0
-MAX_RISK_PCT = 0.02          # Cap 1R per trade at 2.0% of capital (₹1,000 on ₹50k)
+MAX_RISK_PCT = 0.02          # Cap 1R per trade at 2.0% of account equity (₹1,000 on ₹50k)
 MIN_STOP_PCT = 0.002         # Ignore micro-stops < 0.2%
 MAX_STOP_PCT = 0.025         # Reject overly wide stops > 2.5%
 
@@ -25,7 +25,7 @@ MIN_OR_RVOL = 1.5            # Layer 2: 09:15 15m TOD-RVOL >= 1.5x
 MAX_FUEL_USED = 0.80         # Layer 2: Total range consumed from PrevClose <= 0.80 * Daily_ATR(14)
 MAX_SPLIT_GAP = 0.25         # Corporate-action / unadjusted split guard (>25% overnight jump)
 
-WATCHLIST_TOP_K = 5          # Layer 3: Top-5 ranked stocks per direction
+WATCHLIST_TOP_K = 5          # Layer 3: Top-5 direction-aligned stocks per side
 SIGNAL_BAR_TIMES = ("09:30", "09:45", "10:00")  # Confirming by 10:15 IST -> filled at Next-Bar Open
 EOD_EXIT_BAR_TIME = "14:45"  # 14:45 15m bar closes at 15:00 IST (ahead of Angel One 3:05-3:10 PM CAS cutoff)
 
@@ -50,28 +50,33 @@ NSE_FO_MIS_UNIVERSE = [
 
 
 # ==============================================================================
-# 2. EXACT 2026 ANGEL ONE INTRADAY (MIS) CHARGES (ROUNDED STATUTORY BILLING)
+# 2. EXACT 2026 ANGEL ONE INTRADAY (MIS) CHARGES (UNIFIED LONG & SHORT BILLING)
 # ==============================================================================
-def calc_angel_mis_charges(buy_val: float, sell_legs: list) -> float:
+def calc_angel_mis_charges(side: str, entry_val_exec: float, exit_legs: list) -> float:
     """
     Exact 2026 Angel One Equity Intraday (MIS) charge model:
-    - Brokerage: lower of ₹20 or 0.1% (min ₹5) per executed order (buy + each sell leg)
-    - STT: 0.025% on sell turnover, rounded to nearest rupee per contract
-    - NSE Cash Txn (incl. IPFT): 0.00307% per side
-    - SEBI Fee: 0.0001% per side
-    - Stamp Duty: 0.003% on buy turnover, rounded to nearest rupee
+    - Brokerage: lower of ₹20 or 0.1% (min ₹5) per executed order (entry + each exit leg)
+    - STT: 0.025% on sell turnover only, rounded to nearest rupee
+    - NSE Cash Txn (incl. IPFT): 0.00307% per side (effective Mar 1, 2026)
+    - SEBI Fee: 0.0001% (₹10/Cr) per side
+    - Stamp Duty: 0.003% on buy turnover only, rounded to nearest rupee
     - GST: 18% on (Brokerage + NSE Txn + SEBI)
     """
-    sell_total = sum(sell_legs)
-    turnover = buy_val + sell_total
+    exit_total = sum(v for v in exit_legs if v > 0)
+    turnover = entry_val_exec + exit_total
     if turnover <= 0:
         return 0.0
 
-    b_buy = max(5.0, min(20.0, buy_val * 0.001))
-    b_sells = sum(max(5.0, min(20.0, sv * 0.001)) for sv in sell_legs if sv > 0)
-    brokerage = b_buy + b_sells
+    b_entry = max(5.0, min(20.0, entry_val_exec * 0.001))
+    b_exits = sum(max(5.0, min(20.0, ev * 0.001)) for ev in exit_legs if ev > 0)
+    brokerage = b_entry + b_exits
 
-    stt = float(round(sell_total * 0.00025))
+    if side == "LONG":
+        buy_val, sell_val = entry_val_exec, exit_total
+    else:
+        sell_val, buy_val = entry_val_exec, exit_total
+
+    stt = float(round(sell_val * 0.00025))
     txn = turnover * 0.0000307
     sebi = turnover * 0.000001
     stamp = float(round(buy_val * 0.00003))
@@ -88,6 +93,7 @@ def fetch_angel_scrip_tokens(symbols: list) -> dict:
     resp.raise_for_status()
     master = resp.json()
     wanted = {f"{s}-EQ": s for s in symbols}
+    wanted["NIFTYBEES-EQ"] = "NIFTYBEES"  # Full 2-yr SmartAPI Nifty proxy fallback
     tokens = {}
     for row in master:
         if row.get("exch_seg") == "NSE":
@@ -122,7 +128,7 @@ def download_15m_angel(symbols: list, days_back: int = 730) -> tuple:
     if not all([api_key, client_id, password, totp_secret]):
         raise RuntimeError(
             "Missing Angel One secrets (ANGEL_API_KEY, ANGEL_CLIENT_ID, ANGEL_PASSWORD, ANGEL_TOTP_SECRET). "
-            "Use --source yfinance for a 60-day credential-free run."
+            "Use --source yfinance for a 60-day credential-free smoke test."
         )
 
     smart = SmartConnect(api_key=api_key)
@@ -132,6 +138,7 @@ def download_15m_angel(symbols: list, days_back: int = 730) -> tuple:
         raise RuntimeError(f"Angel One login failed: {session}")
 
     tokens = fetch_angel_scrip_tokens(symbols)
+    niftybees_tok = tokens.pop("NIFTYBEES", None)
     missing = [s for s in symbols if s not in tokens]
     print(f"SmartAPI logged in. Mapped {len(tokens)}/{len(symbols)} NSE-EQ tokens.")
     if missing:
@@ -139,12 +146,15 @@ def download_15m_angel(symbols: list, days_back: int = 730) -> tuple:
 
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days_back)
+    dropped_chunks = 0
 
-    def pull_token_15m(token: str) -> pd.DataFrame:
+    def pull_token_15m(token: str, label: str) -> pd.DataFrame:
+        nonlocal dropped_chunks
         chunks = []
         cur_start = start_dt
+        # SmartAPI FIFTEEN_MINUTE allows up to 200 days/request -> 180d halves calls & throttle risk
         while cur_start < end_dt:
-            cur_end = min(cur_start + timedelta(days=90), end_dt)
+            cur_end = min(cur_start + timedelta(days=180), end_dt)
             params = {
                 "exchange": "NSE",
                 "symboltoken": token,
@@ -152,15 +162,23 @@ def download_15m_angel(symbols: list, days_back: int = 730) -> tuple:
                 "fromdate": cur_start.strftime("%Y-%m-%d 09:15"),
                 "todate": cur_end.strftime("%Y-%m-%d 15:30"),
             }
-            for attempt in range(3):
+            chunk_ok = False
+            for attempt in range(4):
                 try:
                     res = smart.getCandleData(params)
-                    if res and res.get("status") and res.get("data"):
-                        chunks.extend(res["data"])
-                    break
+                    if res and res.get("status"):
+                        if res.get("data"):
+                            chunks.extend(res["data"])
+                        chunk_ok = True
+                        break
+                    # Soft rate-limit (AB1004 / status=False): back off and retry instead of silent drop
+                    time.sleep(1.0 * (attempt + 1))
                 except Exception:
-                    time.sleep(0.8 * (attempt + 1))
-            time.sleep(0.35)
+                    time.sleep(1.0 * (attempt + 1))
+            if not chunk_ok:
+                dropped_chunks += 1
+                print(f"  [WARN] Failed chunk for {label} ({cur_start.strftime('%Y-%m-%d')}..{cur_end.strftime('%Y-%m-%d')})")
+            time.sleep(0.38)
             cur_start = cur_end + timedelta(days=1)
 
         if not chunks:
@@ -175,18 +193,21 @@ def download_15m_angel(symbols: list, days_back: int = 730) -> tuple:
         return df.between_time("09:15", "15:15")
 
     print("Pulling Nifty 50 (token 99926000) 15m bars from Angel One...")
-    nifty_df = pull_token_15m("99926000")
+    nifty_df = pull_token_15m("99926000", "NIFTY50")
+    if len(nifty_df) < 1000 and niftybees_tok:
+        print(f"  Nifty index 15m sparse ({len(nifty_df)}b); pulling full 2-yr NIFTYBEES-EQ proxy from SmartAPI...")
+        nifty_df = pull_token_15m(niftybees_tok, "NIFTYBEES")
     if nifty_df.empty:
-        print("  Nifty 15m empty from SmartAPI; pulling ^NSEI from yfinance fallback...")
+        print("  [WARN] SmartAPI Nifty/NIFTYBEES unavailable; falling back to 60-day yfinance ^NSEI.")
         nifty_df = download_single_yf_15m("^NSEI")
 
     stock_data = {}
     for idx, (sym, tok) in enumerate(tokens.items(), 1):
-        df = pull_token_15m(tok)
+        df = pull_token_15m(tok, sym)
         if len(df) >= 600:
             stock_data[sym] = df
         if idx % 10 == 0 or idx == len(tokens):
-            print(f"  Fetched {idx}/{len(tokens)} symbols ({len(stock_data)} valid)...")
+            print(f"  Fetched {idx}/{len(tokens)} symbols ({len(stock_data)} valid, dropped_chunks={dropped_chunks})...")
 
     return nifty_df, stock_data
 
@@ -229,11 +250,6 @@ def download_15m_yfinance(symbols: list) -> tuple:
 # 4. NON-LOOKAHEAD INTRADAY + DAILY FEATURE PRECOMPUTATION
 # ==============================================================================
 def build_daily_prior_stats(df_15m: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregates 15m bars into daily OHLCV and shifts by 1 full trading day so EVERY
-    daily feature (PrevClose, Daily_ATR14, Daily_ATR_Pct, ADR20_Pct) is strictly
-    known before 09:15 IST on trading day d.
-    """
     g = df_15m.copy()
     g["DateStr"] = g.index.strftime("%Y-%m-%d")
     daily = g.groupby("DateStr").agg(
@@ -267,40 +283,44 @@ def enrich_intraday_15m(df_15m: pd.DataFrame) -> tuple:
     df["DateStr"] = df.index.strftime("%Y-%m-%d")
     df["HHMM"] = df.index.strftime("%H:%M")
 
+    # Sanitize zero-volume glitch bars so they never depress TOD_AvgVol20
+    clean_vol = df["Volume"].where(df["Volume"] > 0, np.nan)
+
     # 1. Pure intraday VWAP & Day Open (zero cross-day EMA20 pollution)
     typical = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    df["_tpv"] = typical * df["Volume"]
+    df["_tpv"] = typical * clean_vol.fillna(0.0)
     df["Cum_TPV"] = df.groupby("DateStr")["_tpv"].cumsum()
     df["Cum_Vol"] = df.groupby("DateStr")["Volume"].cumsum().replace(0.0, np.nan)
     df["VWAP"] = df["Cum_TPV"] / df["Cum_Vol"]
     df["Day_Open"] = df.groupby("DateStr")["Open"].transform("first")
 
     # 2. Strictly prior 20-day same-HH:MM TOD volume baseline (fixes U-shape bug)
+    df["_clean_vol"] = clean_vol
     df["TOD_AvgVol20"] = (
-        df.groupby("HHMM")["Volume"]
+        df.groupby("HHMM")["_clean_vol"]
         .transform(lambda s: s.shift(1).rolling(20, min_periods=10).mean())
     )
-    df["TOD_RVOL"] = df["Volume"] / df["TOD_AvgVol20"].replace(0.0, np.nan)
+    df["TOD_RVOL"] = clean_vol / df["TOD_AvgVol20"].replace(0.0, np.nan)
 
     # 3. Prior daily stats joined strictly by DateStr (zero lookahead)
     prior_daily = build_daily_prior_stats(df)
     df = df.join(prior_daily, on="DateStr")
-    df = df.drop(columns=["_tpv", "Cum_TPV", "Cum_Vol"])
+    df = df.drop(columns=["_tpv", "_clean_vol", "Cum_TPV", "Cum_Vol"])
 
     by_day = {d: grp for d, grp in df.groupby("DateStr")}
     return by_day, prior_daily
 
 
 # ==============================================================================
-# 5. 3-LAYER 09:30 SELECTOR & AUDIT-CLEAN 15m SIMULATOR (E1 / E2 / E3)
+# 5. 3-LAYER 09:30 SELECTOR (DIRECTION-ALIGNED) & AUDIT-CLEAN 15m SIMULATOR
 # ==============================================================================
 def select_daily_watchlists(date_str: str, nifty_by_day: dict, stocks_by_day: dict) -> tuple:
     """
     Runs at 09:30 IST after the 09:15 15m Opening Range bar closes:
     - Layer 1 (Move Capacity): Prev_Close >= ₹100, Prior_ADR20_Pct >= 2.5%, no >25% split gap.
     - Layer 2 (Catalyst + Fuel): 09:15 TOD_RVOL >= 1.5x AND total range from Prev_Close <= 0.80 * Daily_ATR.
-    - Layer 3 (Equal-Weighted Ranker): 1/3 RS_norm + 1/3 Signed Opening Efficiency + 1/3 Remaining Fuel.
-      Ranked separately for LONG (bullish RS & efficiency) and SHORT (bearish RS & efficiency).
+    - Layer 3 (Direction-Aligned Ranker): Splits bullish (Signed_Eff > 0 & RS_norm > 0) vs
+      bearish (Signed_Eff < 0 & RS_norm < 0) BEFORE percentile ranking.
     """
     n_day = nifty_by_day.get(date_str)
     nifty_ret_pct = 0.0
@@ -334,17 +354,9 @@ def select_daily_watchlists(date_str: str, nifty_by_day: dict, stocks_by_day: di
             continue
         if prev_c < MIN_PRICE or d_atr <= 0 or d_atr_pct <= 0:
             continue
-
-        # Corporate-action / split gap guard
         if abs(r0["Open"] / prev_c - 1.0) > MAX_SPLIT_GAP:
             continue
-
-        # Layer 1: Move Capacity
-        if adr_pct < MIN_ADR_PCT:
-            continue
-
-        # Layer 2: Catalyst & True Fuel Consumed from Prev_Close
-        if tod_rvol < MIN_OR_RVOL:
+        if adr_pct < MIN_ADR_PCT or tod_rvol < MIN_OR_RVOL:
             continue
 
         tot_range = max(r0["High"], prev_c) - min(r0["Low"], prev_c)
@@ -373,23 +385,31 @@ def select_daily_watchlists(date_str: str, nifty_by_day: dict, stocks_by_day: di
         return {}, {}
 
     cand_df = pd.DataFrame(rows)
-    cand_df["Score_LONG"] = (
-        cand_df["RS_norm"].rank(pct=True)
-        + cand_df["Signed_Eff"].rank(pct=True)
-        + cand_df["Fuel_Left"].rank(pct=True)
-    ) / 3.0
 
-    cand_df["Score_SHORT"] = (
-        (-cand_df["RS_norm"]).rank(pct=True)
-        + (-cand_df["Signed_Eff"]).rank(pct=True)
-        + cand_df["Fuel_Left"].rank(pct=True)
-    ) / 3.0
+    # Strict directional alignment BEFORE ranking (zero cross-direction contamination)
+    long_pool = cand_df[(cand_df["Signed_Eff"] > 0.0) & (cand_df["RS_norm"] > 0.0)].copy()
+    short_pool = cand_df[(cand_df["Signed_Eff"] < 0.0) & (cand_df["RS_norm"] < 0.0)].copy()
 
-    long_top = cand_df.sort_values("Score_LONG", ascending=False).head(WATCHLIST_TOP_K)
-    short_top = cand_df.sort_values("Score_SHORT", ascending=False).head(WATCHLIST_TOP_K)
+    long_map = {}
+    if not long_pool.empty:
+        long_pool["Score_LONG"] = (
+            long_pool["RS_norm"].rank(pct=True)
+            + long_pool["Signed_Eff"].rank(pct=True)
+            + long_pool["Fuel_Left"].rank(pct=True)
+        ) / 3.0
+        for _, r in long_pool.sort_values("Score_LONG", ascending=False).head(WATCHLIST_TOP_K).iterrows():
+            long_map[r["Ticker"]] = dict(r)
 
-    long_map = {r["Ticker"]: dict(r) for _, r in long_top.iterrows()}
-    short_map = {r["Ticker"]: dict(r) for _, r in short_top.iterrows()}
+    short_map = {}
+    if not short_pool.empty:
+        short_pool["Score_SHORT"] = (
+            (-short_pool["RS_norm"]).rank(pct=True)
+            + (-short_pool["Signed_Eff"]).rank(pct=True)
+            + short_pool["Fuel_Left"].rank(pct=True)
+        ) / 3.0
+        for _, r in short_pool.sort_values("Score_SHORT", ascending=False).head(WATCHLIST_TOP_K).iterrows():
+            short_map[r["Ticker"]] = dict(r)
+
     return long_map, short_map
 
 
@@ -399,13 +419,15 @@ def simulate_trade_from_entry(
     side: str,
     meta: dict,
     exit_variant: str,
-    capital: float,
+    account_equity: float,
+    notional_cap: float,
     slip_bps_side: float,
 ) -> dict | None:
     """
-    Executes entry strictly at Next-Bar Open (day_df.iloc[entry_pos]), sizes with 1.0x
-    notional cap AND 2.0% max 1R rupee risk cap, and resolves intra-bar stop vs target
-    pessimistically (STOP CHECKED STRICTLY BEFORE TARGET). Hard EOD exit at 14:45 bar close (15:00 IST).
+    Executes entry strictly at Next-Bar Open (day_df.iloc[entry_pos]):
+    - Sizes with BOTH notional_cap AND account_equity * MAX_RISK_PCT (2.0% of actual account)
+    - Resolves intra-bar stop vs target pessimistically (STOP CHECKED STRICTLY BEFORE TARGET)
+    - Hard EOD exit at 14:45 15m bar close (15:00 IST, ahead of Angel One 3:05-3:10 PM CAS cutoff)
     """
     entry_row = day_df.iloc[entry_pos]
     raw_entry = float(entry_row["Open"])
@@ -415,7 +437,6 @@ def simulate_trade_from_entry(
     or_mid = meta["OR_Mid"]
     d_atr = meta["Daily_ATR"]
 
-    # Structural stop anchored to Daily_ATR(14) & OR_Mid (fixes 5m afternoon ATR distortion)
     if side == "LONG":
         if raw_entry <= or_mid:
             return None
@@ -431,17 +452,16 @@ def simulate_trade_from_entry(
     if risk_pct < MIN_STOP_PCT or risk_pct > MAX_STOP_PCT:
         return None
 
-    # Risk-capped sizing: <= 1.0x notional AND <= 2.0% capital risk per 1R
     slip = slip_bps_side / 10000.0
     exec_entry = raw_entry * (1.0 + slip) if side == "LONG" else raw_entry * (1.0 - slip)
-    max_risk_inr = capital * MAX_RISK_PCT
-    qty_notional = int(capital // exec_entry)
+
+    max_risk_inr = account_equity * MAX_RISK_PCT
+    qty_notional = int(notional_cap // (raw_entry * (1.0 + slip)))
     qty_risk = int(max_risk_inr // risk_ps)
     qty = min(qty_notional, qty_risk)
     if qty < 2:
         return None
 
-    # Pre-registered exit targets
     tp1_px = raw_entry + 1.0 * risk_ps if side == "LONG" else raw_entry - 1.0 * risk_ps
     tp2_mult = 1.75 if exit_variant == "E1_2Ord_TP175" else 2.00
     tp2_px = raw_entry + tp2_mult * risk_ps if side == "LONG" else raw_entry - tp2_mult * risk_ps
@@ -451,7 +471,7 @@ def simulate_trade_from_entry(
     rem_qty = qty
     realized_gross = 0.0
     realized_slip = abs(exec_entry - raw_entry) * qty
-    sell_legs = []
+    exit_legs = []
     status = "EOD 15:00"
     exit_time = EOD_EXIT_BAR_TIME
     last_exit_px = raw_entry
@@ -462,7 +482,7 @@ def simulate_trade_from_entry(
         o_px, h_px, l_px, c_px = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"])
         is_entry_bar = (k == entry_pos)
 
-        # 1. PESSIMISTIC STOP CHECK FIRST (including gap-through at bar Open)
+        # 1. PESSIMISTIC STOP CHECK FIRST (including bar-open gap-through)
         stop_triggered = False
         raw_stop_fill = active_stop
         if side == "LONG":
@@ -481,7 +501,7 @@ def simulate_trade_from_entry(
             pnl_leg = (raw_stop_fill - raw_entry) * rem_qty if side == "LONG" else (raw_entry - raw_stop_fill) * rem_qty
             realized_gross += pnl_leg
             realized_slip += abs(raw_stop_fill - exec_exit) * rem_qty
-            sell_legs.append(exec_exit * rem_qty)
+            exit_legs.append(exec_exit * rem_qty)
             status = ("Trail/BE Exit" if tp1_hit else "Stop Loss")
             exit_time = hhmm
             last_exit_px = raw_stop_fill
@@ -496,7 +516,7 @@ def simulate_trade_from_entry(
                 pnl_leg = (tp2_px - raw_entry) * rem_qty if side == "LONG" else (raw_entry - tp2_px) * rem_qty
                 realized_gross += pnl_leg
                 realized_slip += abs(tp2_px - exec_exit) * rem_qty
-                sell_legs.append(exec_exit * rem_qty)
+                exit_legs.append(exec_exit * rem_qty)
                 status = "Full TP (+1.75R)"
                 exit_time = hhmm
                 last_exit_px = tp2_px
@@ -510,7 +530,7 @@ def simulate_trade_from_entry(
                 pnl_leg = (tp2_px - raw_entry) * rem_qty if side == "LONG" else (raw_entry - tp2_px) * rem_qty
                 realized_gross += pnl_leg
                 realized_slip += abs(tp2_px - exec_exit) * rem_qty
-                sell_legs.append(exec_exit * rem_qty)
+                exit_legs.append(exec_exit * rem_qty)
                 status = "Full TP (+2.0R)"
                 exit_time = hhmm
                 last_exit_px = tp2_px
@@ -530,14 +550,14 @@ def simulate_trade_from_entry(
                 pnl_tp1 = (tp1_px - raw_entry) * tp1_qty if side == "LONG" else (raw_entry - tp1_px) * tp1_qty
                 realized_gross += pnl_tp1
                 realized_slip += abs(tp1_px - exec_tp1) * tp1_qty
-                sell_legs.append(exec_tp1 * tp1_qty)
+                exit_legs.append(exec_tp1 * tp1_qty)
                 active_stop = raw_entry + 0.15 * risk_ps if side == "LONG" else raw_entry - 0.15 * risk_ps
             if tp1_hit and rem_qty > 0 and hit_tp2:
                 exec_tp2 = tp2_px * (1.0 - slip) if side == "LONG" else tp2_px * (1.0 + slip)
                 pnl_tp2 = (tp2_px - raw_entry) * rem_qty if side == "LONG" else (raw_entry - tp2_px) * rem_qty
                 realized_gross += pnl_tp2
                 realized_slip += abs(tp2_px - exec_tp2) * rem_qty
-                sell_legs.append(exec_tp2 * rem_qty)
+                exit_legs.append(exec_tp2 * rem_qty)
                 status = "Full TP2 (+2.0R)"
                 exit_time = hhmm
                 last_exit_px = tp2_px
@@ -550,14 +570,13 @@ def simulate_trade_from_entry(
             pnl_eod = (c_px - raw_entry) * rem_qty if side == "LONG" else (raw_entry - c_px) * rem_qty
             realized_gross += pnl_eod
             realized_slip += abs(c_px - exec_eod) * rem_qty
-            sell_legs.append(exec_eod * rem_qty)
+            exit_legs.append(exec_eod * rem_qty)
             status = "TP1 + EOD 15:00" if tp1_hit else "EOD 15:00"
             exit_time = hhmm
             last_exit_px = c_px
             rem_qty = 0
             break
 
-    # Short-session safety fallback
     if rem_qty > 0:
         last_bar = day_df.iloc[-1]
         c_px = float(last_bar["Close"])
@@ -565,28 +584,12 @@ def simulate_trade_from_entry(
         pnl_eod = (c_px - raw_entry) * rem_qty if side == "LONG" else (raw_entry - c_px) * rem_qty
         realized_gross += pnl_eod
         realized_slip += abs(c_px - exec_eod) * rem_qty
-        sell_legs.append(exec_eod * rem_qty)
+        exit_legs.append(exec_eod * rem_qty)
         status = "TP1 + EOD 15:00" if tp1_hit else "EOD 15:00"
         exit_time = last_bar["HHMM"]
         last_exit_px = c_px
 
-    # Exact Angel One MIS billing (LONG vs SHORT buy/sell leg tax mapping)
-    entry_val_exec = exec_entry * qty
-    if side == "LONG":
-        charges = calc_angel_mis_charges(buy_val=entry_val_exec, sell_legs=sell_legs)
-    else:
-        buy_total = sum(sell_legs)
-        b_open = max(5.0, min(20.0, entry_val_exec * 0.001))
-        b_close = sum(max(5.0, min(20.0, bv * 0.001)) for bv in sell_legs if bv > 0)
-        brok = b_open + b_close
-        turnover = entry_val_exec + buy_total
-        stt = float(round(entry_val_exec * 0.00025))
-        txn = turnover * 0.0000307
-        sebi = turnover * 0.000001
-        stamp = float(round(buy_total * 0.00003))
-        gst = 0.18 * (brok + txn + sebi)
-        charges = float(brok + stt + txn + sebi + stamp + gst)
-
+    charges = calc_angel_mis_charges(side=side, entry_val_exec=exec_entry * qty, exit_legs=exit_legs)
     net_pnl = realized_gross - realized_slip - charges
     one_r_inr = qty * risk_ps
     result_r = realized_gross / one_r_inr if one_r_inr > 0 else 0.0
@@ -608,7 +611,7 @@ def simulate_trade_from_entry(
         "Fees_INR": round(charges, 2),
         "Slip_INR": round(realized_slip, 2),
         "Net_INR": round(net_pnl, 2),
-        "Orders": 1 + len(sell_legs),
+        "Orders": 1 + len(exit_legs),
         "Status": status,
         "Rank_Score": round(meta["Score_LONG"] if side == "LONG" else meta["Score_SHORT"], 3),
     }
@@ -620,7 +623,8 @@ def run_orvwb_clean_backtest(
     stocks_by_day: dict,
     exit_variant: str = "E1_2Ord_TP175",
     sides_allowed: tuple = ("LONG", "SHORT"),
-    capital: float = INIT_CAPITAL,
+    account_equity: float = INIT_CAPITAL,
+    notional_cap: float = INIT_CAPITAL,
     slip_bps_side: float = 5.0,
 ) -> pd.DataFrame:
     trades = []
@@ -687,7 +691,8 @@ def run_orvwb_clean_backtest(
                 for _, sym, side, entry_pos, meta in bar_triggers:
                     tr = simulate_trade_from_entry(
                         stocks_by_day[sym][date_str], entry_pos, side, meta,
-                        exit_variant=exit_variant, capital=capital, slip_bps_side=slip_bps_side,
+                        exit_variant=exit_variant, account_equity=account_equity,
+                        notional_cap=notional_cap, slip_bps_side=slip_bps_side,
                     )
                     if tr is not None:
                         day_trade = tr
@@ -755,18 +760,22 @@ def run_gbm_15m_noise_canary(seed: int = 42) -> dict:
     s_by_day = {f"NOISE_{i:02d}": enrich_intraday_15m(make_path(0.0075, 1000.0))[0] for i in range(30)}
 
     dates = sorted(n_by_day.keys())[25:]
-    tr = run_orvwb_clean_backtest(dates, n_by_day, s_by_day, exit_variant="E1_2Ord_TP175", sides_allowed=("LONG", "SHORT"), capital=INIT_CAPITAL, slip_bps_side=5.0)
+    tr = run_orvwb_clean_backtest(
+        dates, n_by_day, s_by_day, exit_variant="E1_2Ord_TP175",
+        sides_allowed=("LONG", "SHORT"), account_equity=INIT_CAPITAL,
+        notional_cap=INIT_CAPITAL, slip_bps_side=5.0,
+    )
     st = summarize_trades(tr)
     return {"Trades": st["Trades"], "GrPF": st["GrPF"], "NetPF": st["NetPF"], "AvgR": st["AvgR"]}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Audit-Clean ORVWB v6 (15m, 3-Layer Funnel, 2026 CAS-Safe)")
-    parser.add_argument("--source", choices=["angel", "yfinance"], default="angel", help="Data source: angel (2-yr 15m) or yfinance (60-day 15m)")
+    parser = argparse.ArgumentParser(description="Audit-Clean ORVWB v6 (15m, Direction-Aligned 3-Layer Funnel, 2026 CAS-Safe)")
+    parser.add_argument("--source", choices=["angel", "yfinance"], default="angel", help="angel = full 2-yr 15m | yfinance = 60-day smoke test")
     parser.add_argument("--days", type=int, default=730, help="Lookback days for Angel One SmartAPI")
     args = parser.parse_args()
 
-    print(f"=== ORVWB_v6_Audit_Clean (Source: {args.source.upper()} | 15m | 3-Layer Funnel | 15:00 CAS-Safe Exit) ===")
+    print(f"=== ORVWB_v6_Audit_Clean (Source: {args.source.upper()} | 15m | Direction-Aligned Funnel | 15:00 CAS-Safe Exit) ===")
     if args.source == "angel":
         nifty_df, stock_data = download_15m_angel(NSE_FO_MIS_UNIVERSE, days_back=args.days)
     else:
@@ -783,26 +792,35 @@ def main():
     if len(eval_dates) < 10:
         raise RuntimeError("Insufficient trading days after 22-day indicator warmup.")
 
+    nifty_cov = sum(1 for d in eval_dates if d in nifty_by_day) / len(eval_dates) * 100.0
     split_date = eval_dates[len(eval_dates) // 2]
-    print(f"Audit Window: {eval_dates[0]} to {eval_dates[-1]} ({len(eval_dates)} trading days) | IS/OOS Split: {split_date}\n")
+    print(f"Audit Window: {eval_dates[0]} to {eval_dates[-1]} ({len(eval_dates)} trading days) | Nifty RS Coverage: {nifty_cov:.1f}% | IS/OOS Split: {split_date}")
+    if len(eval_dates) < 120:
+        print("  [NOTE] Short sample (<120 trading days — yfinance 60d cap). Use --source angel (730d) for full statistical validity.")
+    print()
 
+    # Note: Acct2L = ₹2L standalone account (2% risk = ₹4k), NOT 4x MIS on a ₹50k account
     matrix_specs = [
-        ("E1_Both_50k_5bps",   "E1_2Ord_TP175",   ("LONG", "SHORT"), 50000.0,  5.0),
-        ("E1_Both_50k_10bps",  "E1_2Ord_TP175",   ("LONG", "SHORT"), 50000.0, 10.0),
-        ("E1_Long_50k_5bps",   "E1_2Ord_TP175",   ("LONG",),         50000.0,  5.0),
-        ("E1_Both_2L_5bps",    "E1_2Ord_TP175",   ("LONG", "SHORT"), 200000.0, 5.0),
-        ("E2_Both_50k_5bps",   "E2_2Ord_Trail035",("LONG", "SHORT"), 50000.0,  5.0),
-        ("E2_Both_50k_10bps",  "E2_2Ord_Trail035",("LONG", "SHORT"), 50000.0, 10.0),
-        ("E2_Long_50k_5bps",   "E2_2Ord_Trail035",("LONG",),         50000.0,  5.0),
-        ("E3_3565_50k_5bps",   "E3_3Ord_35_65",   ("LONG", "SHORT"), 50000.0,  5.0),
-        ("E3_3565_50k_10bps",  "E3_3Ord_35_65",   ("LONG", "SHORT"), 50000.0, 10.0),
-        ("E3_3565_2L_5bps",    "E3_3Ord_35_65",   ("LONG", "SHORT"), 200000.0, 5.0),
+        ("E1_Both_50k_5bps",    "E1_2Ord_TP175",    ("LONG", "SHORT"),  50000.0,  50000.0,  5.0),
+        ("E1_Both_50k_10bps",   "E1_2Ord_TP175",    ("LONG", "SHORT"),  50000.0,  50000.0, 10.0),
+        ("E1_Long_50k_5bps",    "E1_2Ord_TP175",    ("LONG",),          50000.0,  50000.0,  5.0),
+        ("E1_Both_Acct2L_5bps", "E1_2Ord_TP175",    ("LONG", "SHORT"), 200000.0, 200000.0,  5.0),
+        ("E2_Both_50k_5bps",    "E2_2Ord_Trail035", ("LONG", "SHORT"),  50000.0,  50000.0,  5.0),
+        ("E2_Both_50k_10bps",   "E2_2Ord_Trail035", ("LONG", "SHORT"),  50000.0,  50000.0, 10.0),
+        ("E2_Long_50k_5bps",    "E2_2Ord_Trail035", ("LONG",),          50000.0,  50000.0,  5.0),
+        ("E3_3565_50k_5bps",    "E3_3Ord_35_65",    ("LONG", "SHORT"),  50000.0,  50000.0,  5.0),
+        ("E3_3565_50k_10bps",   "E3_3Ord_35_65",    ("LONG", "SHORT"),  50000.0,  50000.0, 10.0),
+        ("E3_3565_Acct2L_5bps", "E3_3Ord_35_65",    ("LONG", "SHORT"), 200000.0, 200000.0,  5.0),
     ]
 
     g1_rows = []
     saved_ledgers = {}
-    for label, evar, sides, cap, bps in matrix_specs:
-        tr = run_orvwb_clean_backtest(eval_dates, nifty_by_day, stocks_by_day, exit_variant=evar, sides_allowed=sides, capital=cap, slip_bps_side=bps)
+    for label, evar, sides, acct, notl, bps in matrix_specs:
+        tr = run_orvwb_clean_backtest(
+            eval_dates, nifty_by_day, stocks_by_day,
+            exit_variant=evar, sides_allowed=sides,
+            account_equity=acct, notional_cap=notl, slip_bps_side=bps,
+        )
         st = summarize_trades(tr)
         st["Variant"] = label
         g1_rows.append(st)
@@ -815,7 +833,7 @@ def main():
     print(pd.DataFrame(g1_rows)[g1_cols].to_string(index=False))
 
     g23_rows = []
-    for label in ("E1_Both_50k_5bps", "E1_Long_50k_5bps", "E2_Both_50k_5bps", "E3_3565_50k_5bps", "E1_Both_2L_5bps"):
+    for label in ("E1_Both_50k_5bps", "E1_Long_50k_5bps", "E2_Both_50k_5bps", "E3_3565_50k_5bps", "E1_Both_Acct2L_5bps"):
         tr = saved_ledgers[label]
         if tr.empty:
             continue
