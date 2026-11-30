@@ -11,19 +11,23 @@ on:
           - nifty100
         default: nifty50
       lookback_days:
-        description: "Calendar days of 1m history (730 = 2yr, 1095 = 3yr)"
+        description: "Calendar days of 1m history (1095 = 3yr required for 150+ OOS active days)"
         type: string
-        default: "730"
+        default: "1095"
       max_api_calls:
-        description: "Max SmartAPI calls per dispatch (keep <= 1500/hr)"
+        description: "Max SmartAPI calls per dispatch (800 recommended)"
         type: string
-        default: "1400"
+        default: "800"
+      max_runtime_minutes:
+        description: "Graceful fetch stop timer in minutes (keep < 60)"
+        type: string
+        default: "45"
       skip_fetch:
         description: "Skip SmartAPI download and run directly on cached parquet"
         type: boolean
         default: false
       run_on_partial_cache:
-        description: "Run backtest even if fetcher paused at max_api_calls"
+        description: "Run backtest even if fetcher paused cleanly"
         type: boolean
         default: false
       broker:
@@ -62,7 +66,7 @@ on:
 jobs:
   fetch-and-backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
 
     steps:
       - name: Checkout repository
@@ -91,6 +95,10 @@ jobs:
             smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-
             smartapi-1m-${{ inputs.universe }}-
 
+      - name: Mark Pre-Fetch Timestamp
+        if: ${{ !inputs.skip_fetch }}
+        run: touch /tmp/fetch_start_marker
+
       - name: Fetch / Resume 1-Minute & Daily Data via SmartAPI
         if: ${{ !inputs.skip_fetch }}
         env:
@@ -109,7 +117,8 @@ jobs:
             --daily-dir data_cache/strategy_c_${{ inputs.universe }}_1d \
             --universe ${{ inputs.universe }} \
             --lookback-days ${{ inputs.lookback_days }} \
-            --max-calls ${{ inputs.max_api_calls }}
+            --max-calls ${{ inputs.max_api_calls }} \
+            --max-runtime-minutes ${{ inputs.max_runtime_minutes }}
 
       - name: Check Cache Completeness & Update Flag
         id: cache-check
@@ -119,20 +128,40 @@ jobs:
           import json, os
           from pathlib import Path
 
-          status_file = Path("data_cache/strategy_c_${{ inputs.universe }}_1m/cache_status.json")
+          d1m = Path("data_cache/strategy_c_${{ inputs.universe }}_1m")
+          d1d = Path("data_cache/strategy_c_${{ inputs.universe }}_1d")
+          status_file = d1m / "cache_status.json"
+          marker = Path("/tmp/fetch_start_marker")
+          marker_mtime = marker.stat().st_mtime if marker.exists() else None
+          skip_fetch = "${{ inputs.skip_fetch }}" == "true"
+
           complete = False
           updated = False
           if status_file.exists():
-              st = json.loads(status_file.read_text())
-              complete = bool(st.get("cache_complete", False))
-              updated = int(st.get("calls_used", 0)) > 0
-              print("Cache status:", st)
+              status_fresh = skip_fetch or (marker_mtime is None) or (status_file.stat().st_mtime > marker_mtime)
+              if status_fresh:
+                  st = json.loads(status_file.read_text())
+                  complete = bool(st.get("cache_complete", False))
+                  updated = (not skip_fetch) and (int(st.get("calls_used", 0)) > 0)
+                  print("Fresh cache status:", st)
+              else:
+                  print("Ignoring stale restored cache_status.json from prior run.")
+
+          if (not skip_fetch) and (marker_mtime is not None):
+              for folder in (d1m, d1d):
+                  if folder.exists():
+                      for p in folder.glob("*.parquet"):
+                          if p.stat().st_mtime > marker_mtime:
+                              updated = True
+                              break
+
+          print(f"complete={complete}, updated={updated}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write(f"complete={'true' if complete else 'false'}\n")
               fh.write(f"updated={'true' if updated else 'false'}\n")
           EOF
 
-      - name: Save Updated Parquet Cache (Only If New Data Fetched)
+      - name: Save Updated Parquet Cache (Only When New Data Written)
         if: always() && !inputs.skip_fetch && steps.cache-check.outputs.updated == 'true'
         uses: actions/cache/save@v4
         with:
