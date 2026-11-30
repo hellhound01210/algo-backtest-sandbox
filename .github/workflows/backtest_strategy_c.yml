@@ -72,7 +72,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -112,8 +111,29 @@ jobs:
             --lookback-days ${{ inputs.lookback_days }} \
             --max-calls ${{ inputs.max_api_calls }}
 
-      - name: Save Updated Parquet Cache (Always Persist Progress)
-        if: always() && !inputs.skip_fetch
+      - name: Check Cache Completeness & Update Flag
+        id: cache-check
+        if: always()
+        run: |
+          python - << 'EOF'
+          import json, os
+          from pathlib import Path
+
+          status_file = Path("data_cache/strategy_c_${{ inputs.universe }}_1m/cache_status.json")
+          complete = False
+          updated = False
+          if status_file.exists():
+              st = json.loads(status_file.read_text())
+              complete = bool(st.get("cache_complete", False))
+              updated = int(st.get("calls_used", 0)) > 0
+              print("Cache status:", st)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"complete={'true' if complete else 'false'}\n")
+              fh.write(f"updated={'true' if updated else 'false'}\n")
+          EOF
+
+      - name: Save Updated Parquet Cache (Only If New Data Fetched)
+        if: always() && !inputs.skip_fetch && steps.cache-check.outputs.updated == 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -121,23 +141,6 @@ jobs:
             data_cache/strategy_c_${{ inputs.universe }}_1d
             data_cache/scrip_master.json
           key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-${{ github.run_id }}
-
-      - name: Check Cache Completeness
-        id: cache-check
-        run: |
-          python - << 'EOF'
-          import json, os
-          from pathlib import Path
-
-          status_file = Path("data_cache/strategy_c_${{ inputs.universe }}_1m/cache_status.json")
-          complete = True
-          if status_file.exists():
-              st = json.loads(status_file.read_text())
-              complete = bool(st.get("cache_complete", False))
-              print("Cache status:", st)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-              fh.write(f"complete={'true' if complete else 'false'}\n")
-          EOF
 
       - name: Run Strategy C v1.2.3 Backtest & Audit Engine
         if: ${{ inputs.skip_fetch || inputs.run_on_partial_cache || steps.cache-check.outputs.complete == 'true' }}
