@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Chunked, Resumable Angel One SmartAPI 1-Minute & Daily Parquet Fetcher for NSE Cash Equities.
+Chunked, Resumable Angel One SmartAPI 1-Minute & Daily Parquet Fetcher (v1.2.3-fixed).
 
 Environment variables (checked in order):
   API Key     : ANGEL_HIST_API_KEY | ANGEL_API_KEY
@@ -16,7 +16,7 @@ import json
 import os
 import time
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -26,13 +26,13 @@ import requests
 from SmartApi import SmartConnect
 
 IST = timezone(timedelta(hours=5, minutes=30))
+BUCKET_EPOCH = date(2020, 1, 1)  # Fixed anchor so historical chunk keys never shift across days
 
 SCRIP_MASTER_URLS = [
     "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
 ]
 
-# Liquid NSE Large-Cap Cash Universe (Nifty 50 + Nifty Next 50 core; missing Scrip Master symbols skipped cleanly)
 NIFTY_50 = [
     "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
     "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
@@ -71,21 +71,16 @@ class SmartAPIRateLimiter:
         self._window: deque = deque()
         self._last_ts = 0.0
 
-    def budget_remaining(self) -> int:
-        return max(0, self.max_calls - self.calls_made)
-
     def acquire(self) -> bool:
         if self.calls_made >= self.max_calls:
             return False
         now = time.monotonic()
 
-        # Respect per-second spacing
         wait_sec = self.min_interval - (now - self._last_ts)
         if wait_sec > 0:
             time.sleep(wait_sec)
             now = time.monotonic()
 
-        # Respect 60-second sliding window
         while self._window and (now - self._window[0]) >= 60.5:
             self._window.popleft()
         if len(self._window) >= self.max_per_min:
@@ -126,7 +121,6 @@ def login_smartapi() -> Tuple[SmartConnect, str]:
 
 
 def load_nse_eq_tokens(cache_file: Path) -> Dict[str, str]:
-    """Downloads or reads cached OpenAPIScripMaster.json and maps NSE EQ symbol -> token."""
     use_cached = cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 86_400
     data = None
 
@@ -145,8 +139,7 @@ def load_nse_eq_tokens(cache_file: Path) -> Dict[str, str]:
                     print(f"[MASTER] Downloading Scrip Master from {url} (attempt {attempt})...")
                     r = requests.get(url, timeout=90, stream=True)
                     r.raise_for_status()
-                    chunks = [chunk for chunk in r.iter_content(chunk_size=1024 * 512) if chunk]
-                    raw_bytes = b"".join(chunks)
+                    raw_bytes = b"".join(chunk for chunk in r.iter_content(chunk_size=1024 * 512) if chunk)
                     parsed = json.loads(raw_bytes.decode("utf-8"))
                     if isinstance(parsed, list) and len(parsed) > 10_000:
                         tmp = cache_file.with_suffix(".tmp")
@@ -167,8 +160,7 @@ def load_nse_eq_tokens(cache_file: Path) -> Dict[str, str]:
         if item.get("exch_seg") == "NSE":
             tsym = str(item.get("symbol", "")).upper()
             if tsym.endswith("-EQ"):
-                base = tsym[:-3]
-                token_map[base] = str(item.get("token"))
+                token_map[tsym[:-3]] = str(item.get("token"))
     print(f"[MASTER] Mapped {len(token_map)} NSE -EQ tokens")
     return token_map
 
@@ -180,10 +172,12 @@ def fetch_candle_chunk(
     interval: str,
     start_dt: datetime,
     end_dt: datetime,
-) -> Tuple[Optional[pd.DataFrame], bool]:
+) -> Tuple[Optional[pd.DataFrame], str]:
     """
-    Returns (df_or_None, budget_ok).
-    df_or_None is an empty DataFrame when the API succeeds with no rows for that window.
+    Returns (df_or_None, status) where status is strictly one of:
+      - "ok"     : API returned status=True (df may be empty if no trades in window)
+      - "budget" : Per-run call limit reached before completing call
+      - "error"  : All retry attempts failed (do NOT mark chunk done or exhausted)
     """
     payload = {
         "exchange": "NSE",
@@ -195,16 +189,16 @@ def fetch_candle_chunk(
 
     for attempt in range(1, 5):
         if not limiter.acquire():
-            return None, False
+            return None, "budget"
         try:
             resp = smart_api.getCandleData(payload)
             if isinstance(resp, dict) and resp.get("status"):
                 rows = resp.get("data") or []
                 if not rows:
-                    return pd.DataFrame(columns=["datetime", "open", "high", "low", "close", "volume"]), True
+                    return pd.DataFrame(columns=["datetime", "open", "high", "low", "close", "volume"]), "ok"
                 df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
                 df["datetime"] = pd.to_datetime(df["datetime"])
-                return df, True
+                return df, "ok"
 
             err_code = str(resp.get("errorcode", "")) if isinstance(resp, dict) else ""
             msg = str(resp.get("message", resp)) if isinstance(resp, dict) else str(resp)
@@ -221,7 +215,7 @@ def fetch_candle_chunk(
             else:
                 time.sleep(5 * attempt)
 
-    return pd.DataFrame(columns=["datetime", "open", "high", "low", "close", "volume"]), True
+    return None, "error"
 
 
 def merge_and_save_parquet(path: Path, frames: List[pd.DataFrame]) -> int:
@@ -238,18 +232,38 @@ def merge_and_save_parquet(path: Path, frames: List[pd.DataFrame]) -> int:
     return len(merged)
 
 
-def build_1m_windows(start_date: datetime, end_dt: datetime, chunk_days: int = 28) -> List[Tuple[datetime, datetime]]:
-    """Generates chronological 28-day windows strictly <= end_dt (safe below 30-day ONE_MINUTE cap)."""
-    windows: List[Tuple[datetime, datetime]] = []
-    cur_end = end_dt
-    while cur_end > start_date:
-        cur_start = max(start_date, cur_end - timedelta(days=chunk_days))
-        cur_start = cur_start.replace(hour=9, minute=15, second=0, microsecond=0)
-        if cur_end <= cur_start:
-            break
-        windows.append((cur_start, cur_end))
-        cur_end = (cur_start - timedelta(days=1)).replace(hour=15, minute=30, second=0, microsecond=0)
-    return windows  # newest -> oldest so empty pre-IPO windows stop early
+def build_fixed_1m_buckets(
+    start_date: date,
+    now_ist: datetime,
+    bucket_days: int = 25,
+) -> List[Tuple[str, datetime, datetime, bool]]:
+    """
+    Generates invariant, epoch-aligned 25-day buckets (newest -> oldest).
+    Returns list of (chunk_key, start_dt, end_dt, is_closed_bucket).
+    Closed buckets strictly end before today's IST date and keep permanent keys across days.
+    """
+    end_date = now_ist.date()
+    first_b = max(0, (start_date - BUCKET_EPOCH).days // bucket_days)
+    last_b = max(first_b, (end_date - BUCKET_EPOCH).days // bucket_days)
+
+    buckets: List[Tuple[str, datetime, datetime, bool]] = []
+    for b in range(last_b, first_b - 1, -1):
+        b_start_d = BUCKET_EPOCH + timedelta(days=b * bucket_days)
+        b_end_d = b_start_d + timedelta(days=bucket_days - 1)
+        is_closed = b_end_d < end_date
+
+        req_start_dt = datetime(b_start_d.year, b_start_d.month, b_start_d.day, 9, 15)
+        if is_closed:
+            req_end_dt = datetime(b_end_d.year, b_end_d.month, b_end_d.day, 15, 30)
+        else:
+            req_end_dt = min(now_ist, datetime(b_end_d.year, b_end_d.month, b_end_d.day, 15, 30))
+
+        if req_end_dt <= req_start_dt:
+            continue
+
+        chunk_key = f"B{bucket_days}_{b_start_d.strftime('%Y%m%d')}_{b_end_d.strftime('%Y%m%d')}"
+        buckets.append((chunk_key, req_start_dt, req_end_dt, is_closed))
+    return buckets
 
 
 def resolve_symbols(args: argparse.Namespace) -> List[str]:
@@ -269,7 +283,7 @@ def main() -> None:
     p.add_argument("--symbols-file", default=None, help="Optional newline-separated symbol list file")
     p.add_argument("--lookback-days", type=int, default=730, help="Calendar days of 1m history (e.g., 730 or 1095)")
     p.add_argument("--max-calls", type=int, default=1400, help="Max API calls per run (stay < 2,000/hr)")
-    p.add_argument("--chunk-days", type=int, default=28, help="Days per ONE_MINUTE chunk (max 30)")
+    p.add_argument("--bucket-days", type=int, default=25, help="Fixed bucket size in days (<= 29)")
     args = p.parse_args()
 
     data_dir = Path(args.data_dir)
@@ -280,10 +294,10 @@ def main() -> None:
     manifest_path = data_dir / "fetch_manifest.json"
     manifest: Dict[str, dict] = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
 
-    # Clamp end timestamp safely behind current IST time (prevents AB1012)
     now_ist = datetime.now(IST).replace(tzinfo=None) - timedelta(minutes=5)
-    target_start = (now_ist - timedelta(days=args.lookback_days)).replace(hour=9, minute=15, second=0, microsecond=0)
-    daily_start = (target_start - timedelta(days=90)).replace(hour=9, minute=15, second=0, microsecond=0)
+    target_start_d = (now_ist - timedelta(days=args.lookback_days)).date()
+    daily_start_dt = datetime.combine(target_start_d - timedelta(days=90), datetime.min.time()).replace(hour=9, minute=15)
+    today_tag = now_ist.strftime("%Y-%m-%d")
 
     symbols = resolve_symbols(args)
     token_map = load_nse_eq_tokens(data_dir.parent / "scrip_master.json")
@@ -291,9 +305,10 @@ def main() -> None:
     limiter = SmartAPIRateLimiter(min_interval_sec=1.65, max_per_min=35, max_calls=args.max_calls)
 
     completed_symbols = 0
-    pending_symbols = 0
+    error_symbols: List[str] = []
     missing_tokens: List[str] = []
     budget_exhausted = False
+    buckets = build_fixed_1m_buckets(target_start_d, now_ist, bucket_days=min(args.bucket_days, 28))
 
     try:
         for sym in symbols:
@@ -305,52 +320,51 @@ def main() -> None:
 
             sym_state = manifest.setdefault(sym, {"done_chunks": [], "daily_until": "", "history_exhausted_before": ""})
             done_set = set(sym_state.get("done_chunks", []))
+            sym_had_error = False
 
-            # 1. Fetch ONE_DAY warm-up file (single call covers up to 2,000 days)
+            # 1. Fetch ONE_DAY warm-up file
             daily_file = daily_dir / f"{sym}.parquet"
-            today_tag = now_ist.strftime("%Y-%m-%d")
             if not daily_file.exists() or sym_state.get("daily_until") != today_tag:
-                d_df, ok = fetch_candle_chunk(smart_api, limiter, token, "ONE_DAY", daily_start, now_ist)
-                if not ok:
+                d_df, st = fetch_candle_chunk(smart_api, limiter, token, "ONE_DAY", daily_start_dt, now_ist)
+                if st == "budget":
                     budget_exhausted = True
-                    pending_symbols += 1
                     break
-                if d_df is not None and not d_df.empty:
-                    merge_and_save_parquet(daily_file, [d_df])
-                sym_state["daily_until"] = today_tag
+                if st == "error":
+                    sym_had_error = True
+                else:
+                    if d_df is not None and not d_df.empty:
+                        merge_and_save_parquet(daily_file, [d_df])
+                    sym_state["daily_until"] = today_tag
 
-            # 2. Fetch missing 28-day ONE_MINUTE windows (newest -> oldest)
-            windows = build_1m_windows(target_start, now_ist, chunk_days=min(args.chunk_days, 29))
+            # 2. Fetch missing epoch-aligned ONE_MINUTE buckets (newest -> oldest)
             new_frames: List[pd.DataFrame] = []
             consec_empty = 0
             exhausted_before = sym_state.get("history_exhausted_before", "")
-            sym_incomplete = False
 
-            for w_start, w_end in windows:
-                chunk_key = f"{w_start.strftime('%Y%m%d')}_{w_end.strftime('%Y%m%d')}"
-                # Skip historical chunks already completed (always refresh the newest chunk if date advanced)
-                if chunk_key in done_set:
+            for chunk_key, w_start, w_end, is_closed in buckets:
+                if is_closed and chunk_key in done_set:
                     continue
                 if exhausted_before and w_end.strftime("%Y-%m-%d") <= exhausted_before:
                     continue
 
-                df_chunk, ok = fetch_candle_chunk(smart_api, limiter, token, "ONE_MINUTE", w_start, w_end)
-                if not ok:
+                df_chunk, st = fetch_candle_chunk(smart_api, limiter, token, "ONE_MINUTE", w_start, w_end)
+                if st == "budget":
                     budget_exhausted = True
-                    sym_incomplete = True
                     break
+                if st == "error":
+                    sym_had_error = True
+                    consec_empty = 0
+                    continue
 
                 if df_chunk is not None and not df_chunk.empty:
                     new_frames.append(df_chunk)
                     consec_empty = 0
-                    # Mark closed past chunks done; leave current day's open chunk refreshable
-                    if w_end.date() < now_ist.date():
+                    if is_closed:
                         done_set.add(chunk_key)
                 else:
                     consec_empty += 1
-                    if w_end.date() < now_ist.date():
+                    if is_closed:
                         done_set.add(chunk_key)
-                    # Stop walking further back after 2 consecutive empty 28-day chunks (pre-listing / retention limit)
                     if consec_empty >= 2:
                         sym_state["history_exhausted_before"] = w_end.strftime("%Y-%m-%d")
                         break
@@ -364,9 +378,11 @@ def main() -> None:
             sym_state["done_chunks"] = sorted(done_set)
             manifest_path.write_text(json.dumps(manifest, indent=2))
 
-            if sym_incomplete or budget_exhausted:
-                pending_symbols += 1
+            if budget_exhausted:
                 break
+            if sym_had_error:
+                error_symbols.append(sym)
+                continue
             completed_symbols += 1
 
     finally:
@@ -380,15 +396,16 @@ def main() -> None:
     status = {
         "completed_symbols": completed_symbols,
         "remaining_symbols": remaining,
+        "error_symbols": error_symbols,
         "missing_tokens": missing_tokens,
         "calls_used": limiter.calls_made,
         "budget_exhausted": budget_exhausted,
-        "cache_complete": (remaining == 0 and not budget_exhausted),
+        "cache_complete": (remaining == 0 and not budget_exhausted and len(error_symbols) == 0),
     }
     (data_dir / "cache_status.json").write_text(json.dumps(status, indent=2))
     print(f"\n[SUMMARY] {json.dumps(status)}")
     if not status["cache_complete"]:
-        print("[INFO] Per-run call budget reached cleanly. Re-dispatch workflow to resume from cached progress.")
+        print("[INFO] Cache incomplete (budget reached or transient chunk errors). Re-dispatch to resume cleanly.")
 
 
 if __name__ == "__main__":
