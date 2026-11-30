@@ -1,0 +1,167 @@
+name: Backtest Strategy C v1.2.3 (SmartAPI 1m)
+
+on:
+  workflow_dispatch:
+    inputs:
+      universe:
+        description: "Equity universe to fetch & test"
+        type: choice
+        options:
+          - nifty50
+          - nifty100
+        default: nifty50
+      lookback_days:
+        description: "Calendar days of 1m history (730 = 2yr, 1095 = 3yr)"
+        type: string
+        default: "730"
+      max_api_calls:
+        description: "Max SmartAPI calls per dispatch (keep <= 1500/hr)"
+        type: string
+        default: "1400"
+      skip_fetch:
+        description: "Skip SmartAPI download and run directly on cached parquet"
+        type: boolean
+        default: false
+      run_on_partial_cache:
+        description: "Run backtest even if fetcher paused at max_api_calls"
+        type: boolean
+        default: false
+      broker:
+        description: "Brokerage schedule (A=Angel One, B=Zerodha/Dhan)"
+        type: choice
+        options:
+          - A
+          - B
+        default: A
+      live_capital:
+        description: "Actual live deployment capital in INR for Tier-2 gate"
+        type: string
+        default: "100000"
+      variant:
+        description: "Exit variant (auto picks best Validation Sharpe)"
+        type: choice
+        options:
+          - auto
+          - A
+          - B
+        default: auto
+      side_mode:
+        description: "Directional mode (auto picks best Validation Sharpe)"
+        type: choice
+        options:
+          - auto
+          - both
+          - long
+          - short
+        default: auto
+      run_oos:
+        description: "Unlock single-pass OOS audit (leave false for Step 1 IS/Val)"
+        type: boolean
+        default: false
+
+jobs:
+  fetch-and-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow requests pyotp smartapi-python logzero websocket-client pycryptodome
+
+      - name: Restore SmartAPI 1m Parquet Cache
+        id: restore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_cache/strategy_c_${{ inputs.universe }}_1m
+            data_cache/strategy_c_${{ inputs.universe }}_1d
+            data_cache/scrip_master.json
+          key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-${{ github.run_id }}
+          restore-keys: |
+            smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-
+            smartapi-1m-${{ inputs.universe }}-
+
+      - name: Fetch / Resume 1-Minute & Daily Data via SmartAPI
+        if: ${{ !inputs.skip_fetch }}
+        env:
+          ANGEL_HIST_API_KEY: ${{ secrets.ANGEL_HIST_API_KEY }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          ANGEL_TOTP_KEY: ${{ secrets.ANGEL_TOTP_KEY }}
+        run: |
+          python fetch_smartapi_1m_cache.py \
+            --data-dir data_cache/strategy_c_${{ inputs.universe }}_1m \
+            --daily-dir data_cache/strategy_c_${{ inputs.universe }}_1d \
+            --universe ${{ inputs.universe }} \
+            --lookback-days ${{ inputs.lookback_days }} \
+            --max-calls ${{ inputs.max_api_calls }}
+
+      - name: Save Updated Parquet Cache (Always Persist Progress)
+        if: always() && !inputs.skip_fetch
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            data_cache/strategy_c_${{ inputs.universe }}_1m
+            data_cache/strategy_c_${{ inputs.universe }}_1d
+            data_cache/scrip_master.json
+          key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-${{ github.run_id }}
+
+      - name: Check Cache Completeness
+        id: cache-check
+        run: |
+          python - << 'EOF'
+          import json, os
+          from pathlib import Path
+
+          status_file = Path("data_cache/strategy_c_${{ inputs.universe }}_1m/cache_status.json")
+          complete = True
+          if status_file.exists():
+              st = json.loads(status_file.read_text())
+              complete = bool(st.get("cache_complete", False))
+              print("Cache status:", st)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"complete={'true' if complete else 'false'}\n")
+          EOF
+
+      - name: Run Strategy C v1.2.3 Backtest & Audit Engine
+        if: ${{ inputs.skip_fetch || inputs.run_on_partial_cache || steps.cache-check.outputs.complete == 'true' }}
+        run: |
+          OOS_FLAG=""
+          if [ "${{ inputs.run_oos }}" = "true" ]; then
+            OOS_FLAG="--run-oos"
+          fi
+          python backtest_strategy_c_v1_2_3.py \
+            --data-dir data_cache/strategy_c_${{ inputs.universe }}_1m \
+            --daily-dir data_cache/strategy_c_${{ inputs.universe }}_1d \
+            --broker ${{ inputs.broker }} \
+            --live-capital ${{ inputs.live_capital }} \
+            --variant ${{ inputs.variant }} \
+            --side-mode ${{ inputs.side_mode }} \
+            --out-dir results_strategy_c_v1_2_3 \
+            $OOS_FLAG
+
+      - name: Upload Backtest Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-c-v1-2-3-${{ inputs.universe }}-run-${{ github.run_number }}
+          path: |
+            results_strategy_c_v1_2_3/
+            data_cache/strategy_c_${{ inputs.universe }}_1m/cache_status.json
+          if-no-files-found: warn
