@@ -1,0 +1,71 @@
+name: ORVWB v6 Paper-Trader Parity Walk-Forward Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      eval_days:
+        description: "Walk-forward evaluation window in calendar days (180 ~20m cold | 365 ~35m cold)"
+        required: true
+        default: "365"
+        type: choice
+        options:
+          - "180"
+          - "365"
+
+concurrency:
+  group: orvwb-paper-parity-backtest
+  cancel-in-progress: false
+
+jobs:
+  run-orvwb-paper-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install smartapi-python websocket-client pyotp logzero pandas numpy
+
+      - name: Restore SmartAPI Candle Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: orvwb_paper_parity_cache
+          key: orvwb-parity-cache-v2-${{ inputs.eval_days }}-${{ github.run_id }}
+          restore-keys: |
+            orvwb-parity-cache-v2-${{ inputs.eval_days }}-
+            orvwb-parity-cache-v2-
+
+      - name: Run Paper-Trader Parity Walk-Forward Backtest
+        id: run_bt
+        env:
+          PYTHONUNBUFFERED: "1"
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: python backtest_orvwb_paper_parity.py --eval-days "${{ inputs.eval_days }}"
+
+      - name: Save SmartAPI Candle Cache (Preserves Partial Runs, Skips 0-Call Hits)
+        if: always() && steps.run_bt.outputs.api_calls != '0' && hashFiles('orvwb_paper_parity_cache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: orvwb_paper_parity_cache
+          key: orvwb-parity-cache-v2-${{ inputs.eval_days }}-${{ github.run_id }}
+
+      - name: Upload Walk-Forward Ledgers & Weekly Watchlists
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orvwb-paper-parity-results-${{ inputs.eval_days }}d
+          path: |
+            ORVWB_PaperParity_WF_Ledger.csv
+            ORVWB_PaperParity_Weekly_Watchlists.csv
+            ORVWB_Static_Default10_Ledger.csv
+          if-no-files-found: warn
