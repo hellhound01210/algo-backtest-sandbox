@@ -1,0 +1,147 @@
+name: Backtest Strategy B2 v1.0 (Cached 1m)
+
+on:
+  workflow_dispatch:
+    inputs:
+      universe:
+        description: "Cached equity universe"
+        type: choice
+        options:
+          - nifty50
+          - nifty100
+        default: nifty50
+      lookback_days:
+        description: "Cached lookback window (must match existing SmartAPI cache)"
+        type: string
+        default: "1095"
+      sizing_mode:
+        description: "2b = 1.4x MIS 0.60% floor (recommended), 2a = strict 1x cash 0.82% floor"
+        type: choice
+        options:
+          - 2b
+          - 2a
+        default: 2b
+      broker:
+        description: "Brokerage schedule (A=Angel One, B=Zerodha/Dhan)"
+        type: choice
+        options:
+          - A
+          - B
+        default: A
+      live_capital:
+        description: "Actual live deployment capital in INR for Tier-2 gate"
+        type: string
+        default: "100000"
+      variant:
+        description: "Exit variant (A=1.5R TP, B=+1R BE->EOD, auto=best Val Sharpe)"
+        type: choice
+        options:
+          - auto
+          - A
+          - B
+        default: auto
+      side_mode:
+        description: "Directional mode (auto=best Val Sharpe)"
+        type: choice
+        options:
+          - auto
+          - both
+          - long
+          - short
+        default: auto
+      run_oos:
+        description: "Unlock single-pass OOS audit (leave false for Step 1 IS/Val)"
+        type: boolean
+        default: false
+
+jobs:
+  backtest-b2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow
+
+      - name: Restore Existing SmartAPI 1m Parquet Cache
+        id: restore-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data_cache/strategy_c_${{ inputs.universe }}_1m
+            data_cache/strategy_c_${{ inputs.universe }}_1d
+            data_cache/scrip_master.json
+          key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-readonly-${{ github.run_id }}
+          restore-keys: |
+            smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-
+
+      - name: Verify Cached 1m & 1d Parquet Files
+        env:
+          UNIVERSE: ${{ inputs.universe }}
+        run: |
+          python - << 'EOF'
+          import json, os, sys
+          from pathlib import Path
+
+          univ = os.environ["UNIVERSE"]
+          d1m = Path(f"data_cache/strategy_c_{univ}_1m")
+          d1d = Path(f"data_cache/strategy_c_{univ}_1d")
+          f1m = list(d1m.glob("*.parquet")) if d1m.exists() else []
+          f1d = list(d1d.glob("*.parquet")) if d1d.exists() else []
+          print(f"Found {len(f1m)} 1m parquet files and {len(f1d)} 1d parquet files.")
+
+          status_file = d1m / "cache_status.json"
+          if status_file.exists():
+              st = json.loads(status_file.read_text(encoding="utf-8"))
+              print("Cache status:", st)
+              if not st.get("cache_complete", False):
+                  print("[ERROR] Restored cache is incomplete (cache_complete=false).")
+                  sys.exit(1)
+
+          if len(f1m) < 45 or len(f1d) < 45:
+              print("[ERROR] SmartAPI 1m/1d cache missing or incomplete. Run backtest_strategy_c.yml first.")
+              sys.exit(1)
+          EOF
+
+      - name: Run Strategy B2 v1.0.1 Backtest & Audit Engine
+        env:
+          UNIVERSE: ${{ inputs.universe }}
+          SIZING_MODE: ${{ inputs.sizing_mode }}
+          BROKER: ${{ inputs.broker }}
+          LIVE_CAPITAL: ${{ inputs.live_capital }}
+          VARIANT: ${{ inputs.variant }}
+          SIDE_MODE: ${{ inputs.side_mode }}
+          RUN_OOS: ${{ inputs.run_oos }}
+        run: |
+          OOS_FLAG=""
+          if [ "$RUN_OOS" = "true" ]; then
+            OOS_FLAG="--run-oos"
+          fi
+          python backtest_strategy_b2_v1_0.py \
+            --data-dir "data_cache/strategy_c_${UNIVERSE}_1m" \
+            --daily-dir "data_cache/strategy_c_${UNIVERSE}_1d" \
+            --sizing-mode "$SIZING_MODE" \
+            --broker "$BROKER" \
+            --live-capital "$LIVE_CAPITAL" \
+            --variant "$VARIANT" \
+            --side-mode "$SIDE_MODE" \
+            --out-dir results_strategy_b2_v1_0 \
+            $OOS_FLAG
+
+      - name: Upload Backtest Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strategy-b2-v1-0-${{ inputs.universe }}-${{ inputs.sizing_mode }}-run-${{ github.run_number }}
+          path: results_strategy_b2_v1_0/
+          if-no-files-found: warn
