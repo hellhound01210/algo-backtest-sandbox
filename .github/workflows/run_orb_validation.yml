@@ -3,16 +3,16 @@ name: ORB 3-Way Validation
 on:
   workflow_dispatch:
     inputs:
-      cache_dir:
-        description: "Exact cache path used by your fetch workflow (no leading ./ mismatch)"
+      universe:
+        description: "Exact universe string used when saving SmartAPI cache (case-sensitive)"
         type: string
         required: true
-        default: "data/smartapi_1m_cache"
-      cache_key_prefix:
-        description: "Cache key prefix used by your fetch workflow"
+        default: "nifty50"
+      lookback_days:
+        description: "Exact lookback_days used when saving SmartAPI cache"
         type: string
         required: true
-        default: "smartapi-1m-cache-"
+        default: "1095"
       broker:
         description: "Broker fee profile"
         type: choice
@@ -59,19 +59,24 @@ jobs:
         id: restore-cache
         uses: actions/cache/restore@v4
         with:
-          path: ${{ inputs.cache_dir }}
-          key: ${{ inputs.cache_key_prefix }}
+          # Must match backtest_strategy_c.yml's save path block line-for-line
+          path: |
+            data_cache/strategy_c_${{ inputs.universe }}_1m
+            data_cache/strategy_c_${{ inputs.universe }}_1d
+            data_cache/scrip_master.json
+          key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-readonly-${{ github.run_id }}
           restore-keys: |
-            ${{ inputs.cache_key_prefix }}
+            smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-
+            smartapi-1m-${{ inputs.universe }}-
 
       - name: Verify cache files exist
         env:
-          CACHE_DIR: ${{ inputs.cache_dir }}
+          CACHE_DIR: data_cache/strategy_c_${{ inputs.universe }}_1m
           MATCHED_KEY: ${{ steps.restore-cache.outputs.cache-matched-key }}
         run: |
-          echo "Matched cache key: ${MATCHED_KEY:-<NONE - cache miss or repo-committed dir>}"
+          echo "Matched cache key: ${MATCHED_KEY:-<NONE - cache miss>}"
           if [ ! -d "$CACHE_DIR" ]; then
-            echo "ERROR: Directory '$CACHE_DIR' does not exist. Check cache_dir, cache_key_prefix, and 7-day cache expiry."
+            echo "ERROR: Directory '$CACHE_DIR' does not exist. Check universe/lookback_days, path lines in backtest_strategy_c.yml, and 7-day cache expiry."
             exit 1
           fi
           COUNT=$(find "$CACHE_DIR" -maxdepth 1 -type f ! -name ".*" \( -iname "*.parquet" -o -iname "*.csv" \) | wc -l)
@@ -84,7 +89,7 @@ jobs:
 
       - name: Run ORB validation
         env:
-          CACHE_DIR: ${{ inputs.cache_dir }}
+          CACHE_DIR: data_cache/strategy_c_${{ inputs.universe }}_1m
           BROKER: ${{ inputs.broker }}
           CAPITAL: ${{ inputs.capital }}
           RISK: ${{ inputs.risk }}
