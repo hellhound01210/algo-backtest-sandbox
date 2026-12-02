@@ -38,6 +38,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   validate-orb:
     runs-on: ubuntu-latest
@@ -59,7 +63,7 @@ jobs:
         id: restore-cache
         uses: actions/cache/restore@v4
         with:
-          # Must match backtest_strategy_c.yml's save path block line-for-line
+          # Matches backtest_strategy_c.yml save path block line-for-line
           path: |
             data_cache/strategy_c_${{ inputs.universe }}_1m
             data_cache/strategy_c_${{ inputs.universe }}_1d
@@ -67,7 +71,6 @@ jobs:
           key: smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-readonly-${{ github.run_id }}
           restore-keys: |
             smartapi-1m-${{ inputs.universe }}-${{ inputs.lookback_days }}-
-            smartapi-1m-${{ inputs.universe }}-
 
       - name: Verify cache files exist
         env:
@@ -76,7 +79,7 @@ jobs:
         run: |
           echo "Matched cache key: ${MATCHED_KEY:-<NONE - cache miss>}"
           if [ ! -d "$CACHE_DIR" ]; then
-            echo "ERROR: Directory '$CACHE_DIR' does not exist. Check universe/lookback_days, path lines in backtest_strategy_c.yml, and 7-day cache expiry."
+            echo "ERROR: Directory '$CACHE_DIR' does not exist. Check universe/lookback_days and 7-day cache expiry."
             exit 1
           fi
           COUNT=$(find "$CACHE_DIR" -maxdepth 1 -type f ! -name ".*" \( -iname "*.parquet" -o -iname "*.csv" \) | wc -l)
@@ -95,6 +98,7 @@ jobs:
           RISK: ${{ inputs.risk }}
           RESERVE_MARGIN_ON_ARM: ${{ inputs.reserve_margin_on_arm }}
         run: |
+          mkdir -p orb_audit_out
           ARGS=(
             --cache-dir "$CACHE_DIR"
             --out-dir orb_audit_out
@@ -105,7 +109,19 @@ jobs:
           if [ "$RESERVE_MARGIN_ON_ARM" = "true" ]; then
             ARGS+=(--reserve-margin-on-arm)
           fi
-          python -u orb_harness/run_orb_validation.py "${ARGS[@]}"
+          python -u run_orb_validation.py "${ARGS[@]}" 2>&1 | tee orb_audit_out/validation_report.txt
+
+      - name: Publish report to Job Summary
+        if: success() || failure()
+        run: |
+          if [ -f orb_audit_out/validation_report.txt ]; then
+            {
+              echo "## ORB 3-Way Validation Report"
+              echo '```text'
+              cat orb_audit_out/validation_report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload validation reports
         if: success() || failure()
