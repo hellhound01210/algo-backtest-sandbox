@@ -7,10 +7,13 @@ on:
         description: "Trailing calendar days to fetch"
         default: "120"
       eval_trading_days:
-        description: "Trading days to evaluate after warmup"
-        default: "60"
+        description: "Trading days to evaluate after warmup (0 = all warmed)"
+        default: "100"
       offline_cache:
         description: "Use cached 5m CSVs only (true/false)"
+        default: "false"
+      diagnose:
+        description: "Run baseline slicing + ablation matrix (true/false)"
         default: "false"
       baseline_csv:
         description: "Path to Nifty 200 baseline CSV"
@@ -57,15 +60,18 @@ jobs:
           ANGEL_MPIN: ${{ secrets.ANGEL_PIN || secrets.ANGEL_MPIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
         run: |
-          OFFLINE_FLAG=""
+          EXTRA_FLAGS=""
           if [ "${{ github.event.inputs.offline_cache }}" = "true" ]; then
-            OFFLINE_FLAG="--offline-cache"
+            EXTRA_FLAGS="$EXTRA_FLAGS --offline-cache"
+          fi
+          if [ "${{ github.event.inputs.diagnose }}" = "true" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --diagnose"
           fi
           python validate_6gate_orb.py \
             --baseline-csv "${{ github.event.inputs.baseline_csv }}" \
             --days "${{ github.event.inputs.days }}" \
             --eval-trading-days "${{ github.event.inputs.eval_trading_days }}" \
-            $OFFLINE_FLAG
+            $EXTRA_FLAGS
 
       - name: Detect Cache Update
         id: post_hash
@@ -91,10 +97,10 @@ jobs:
           path: data_cache/nifty200_5m
           key: nifty200-5m-v2-d${{ github.event.inputs.days }}-${{ steps.post_hash.outputs.hash }}
 
-      - name: Upload Backtest Trade Ledger
+      - name: Upload Backtest Artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: backtest-6gate-orb-results
-          path: results/trades_6gate_orb.csv
+          path: results/*.csv
           if-no-files-found: ignore
