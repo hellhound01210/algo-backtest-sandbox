@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
@@ -283,7 +284,7 @@ def fetch_5m_range_smartapi(
     start_d: date,
     end_d: date,
     chunk_days: int = 90,
-    min_delay_sec: float = 0.50,
+    min_delay_sec: float = 1.25,
 ) -> Tuple[pd.DataFrame, SmartConnect, bool]:
     """
     Fetches FIVE_MINUTE candles in <=90-day chunks (SmartAPI cap is 100 days/call).
@@ -520,7 +521,7 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     tp = (frame["high"] + frame["low"] + frame["close"]) / 3.0
     tpv = tp * frame["volume"]
     cum_vol = frame.groupby("date")["volume"].cumsum()
-    cum_tpv = tpv.groupby("date").cumsum()
+    cum_tpv = tpv.groupby(frame["date"]).cumsum()
     frame["vwap"] = np.where(cum_vol > 0, cum_tpv / cum_vol, np.nan)
 
     # Causal running session extremes (up to current bar AND strictly prior to current bar)
@@ -1144,6 +1145,9 @@ def print_audit_report(trades: List[TradeRecord], diag: Dict[str, float], out_di
 # =============================================================================
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     parser = argparse.ArgumentParser(description="Causal Nifty 200 6-Gate 5m ORB Backtester")
     parser.add_argument("--baseline-csv", type=str, default="data/nifty200_baseline.csv")
     parser.add_argument("--days", type=int, default=120, help="Trailing calendar days to sync")
