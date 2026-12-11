@@ -10,7 +10,9 @@ Guarantees:
      buy-leg STT/stamp adjustment on same-day stop-outs) plus 0.10% slippage per side.
   4. Real cash + SEBI 80/20 T+1 CNC settlement accounting, upside chase + downside structural
      open guards, gap-down SL fills, exact END_OF_TEST equity reconciliation, >30% unadjusted
-     split masking with 200-day cooldown, and Y1 / Y2 / Y3 splits vs NIFTYBEES & EW Nifty 200.
+     split masking with 200-day cooldown.
+  5. Diagnostic audit: winning vs losing trail splits, closed-only vs EOT PnL, MFE giveback,
+     capital exposure %, effective risk %, and causal annually-rebalanced EW benchmark.
 """
 
 from __future__ import annotations
@@ -102,6 +104,7 @@ class OpenSwingPos:
     industry: str
     entry_date: str
     entry_price: float
+    entry_equity: float
     qty: int
     buy_charges: float
     init_sl_price: float
@@ -128,6 +131,7 @@ class SwingTrade:
     exit_price: float
     qty: int
     sl_width_pct: float
+    eff_risk_pct: float
     exit_reason: str
     gross_pnl: float
     charges_inr: float
@@ -144,7 +148,7 @@ class PrecomputedSwingData:
     by_date: Dict[str, Dict[str, dict]]
     bench_series: pd.DataFrame
     breadth_50dma: Dict[str, float]
-    ew_index_close: pd.Series
+    adj_price_panel: pd.DataFrame
     sorted_dates: List[str]
     split_anomalies: List[Tuple[str, str, float]]
 
@@ -377,7 +381,6 @@ def load_or_fetch_daily_universe(
     )
 
     end_d = last_closed_session_date_ist()
-    # +400 calendar days guarantees >=252 trading days warmup before Day 1 of eval window
     start_d = end_d - timedelta(days=eval_years * 365 + 400)
     req_from_str = start_d.strftime("%Y-%m-%d")
     req_to_str = end_d.strftime("%Y-%m-%d")
@@ -543,35 +546,31 @@ def prepare_daily_frame(
     f["sma200"] = f["close"].rolling(200, min_periods=200).mean()
     f["sma200_prev20"] = f["sma200"].shift(20)
 
-    # Exact same-day TR masking on split anomalies (fixes t+1 off-by-one bug)
     f["atr10"] = wilder_atr(f["high"], f["low"], f["close"], 10, anomaly_mask=f["is_split_anomaly"])
     f["atr14"] = wilder_atr(f["high"], f["low"], f["close"], 14, anomaly_mask=f["is_split_anomaly"])
     f["atr50"] = wilder_atr(f["high"], f["low"], f["close"], 50, anomaly_mask=f["is_split_anomaly"])
 
-    # Prior N-day levels (shifted by 1 so Day T compares strictly against prior completed window)
     f["prior_high_20"] = f["high"].shift(1).rolling(20, min_periods=20).max()
     f["prior_high_10"] = f["high"].shift(1).rolling(10, min_periods=10).max()
     f["prior_low_10"] = f["low"].shift(1).rolling(10, min_periods=10).min()
     f["prior_low_5"] = f["low"].rolling(5, min_periods=5).min()
     f["high_252"] = f["high"].rolling(252, min_periods=180).max()
 
-    # Volume & turnover baselines (shifted 1 so today's breakout spike doesn't inflate its own average)
     f["vol_sma20"] = f["volume"].shift(1).rolling(20, min_periods=20).mean()
     f["turnover"] = f["close"] * f["volume"]
     f["turnover_sma20"] = f["turnover"].shift(1).rolling(20, min_periods=20).mean()
 
-    # Recent pullback touch of 20-EMA over last 5 sessions (inclusive of today)
     touch_ema = (f["low"] <= f["ema20"] * 1.015).astype(int)
     f["touched_ema20_5d"] = touch_ema.rolling(5, min_periods=1).max() > 0
 
-    # 63-day (3-month) momentum / RS score (masked if split occurred in last 63 days)
     split_in_63 = f["is_split_anomaly"].astype(int).rolling(63, min_periods=1).max() > 0
     raw_rs63 = f["close"] / f["close"].shift(63) - 1.0
     f["rs63"] = np.where(split_in_63, np.nan, raw_rs63)
 
-    # Daily return for equal-weight universe benchmark (skip split anomalies)
+    # Split-masked daily return and synthetic split-adjusted price series (for realistic benchmarks)
     raw_ret1 = f["close"] / prev_close - 1.0
     f["ret1"] = np.where(f["is_split_anomaly"] | (raw_ret1.abs() > max_split_gap_pct), np.nan, raw_ret1)
+    f["adj_idx"] = (1.0 + pd.Series(f["ret1"], index=f.index).fillna(0.0)).cumprod()
 
     return f, anomalies
 
@@ -585,6 +584,7 @@ def precompute_swing_dataset(
     by_date: Dict[str, Dict[str, dict]] = {}
     all_anomalies: List[Tuple[str, str, float]] = []
     all_dates = set()
+    adj_cols: Dict[str, pd.Series] = {}
 
     bench_df = pd.DataFrame()
     for sym, df in raw_data.items():
@@ -596,6 +596,7 @@ def precompute_swing_dataset(
             bench_df = prep.set_index("date")[["open", "high", "low", "close", "sma50", "sma200"]]
             continue
         frames[sym] = prep
+        adj_cols[sym] = prep.set_index("date")["adj_idx"]
         for rec in prep.to_dict("records"):
             dt = rec["date"]
             all_dates.add(dt)
@@ -603,31 +604,24 @@ def precompute_swing_dataset(
 
     sorted_dates = sorted(all_dates)
 
-    # Compute causal Nifty 200 breadth (% > 50-DMA) and Equal-Weight Buy-and-Hold index
+    # Split-adjusted price panel: NaN before a stock's listing date, ffilled after (strictly causal)
+    adj_panel = pd.DataFrame(adj_cols).reindex(sorted_dates).ffill()
+
     breadth_50dma: Dict[str, float] = {}
-    ew_levels: List[float] = []
-    ew_val = 100.0
     for dt in sorted_dates:
         day_map = by_date.get(dt, {})
         valid_50, above_50 = 0, 0
-        rets = []
         for rec in day_map.values():
-            c, s50, r1 = rec.get("close"), rec.get("sma50"), rec.get("ret1")
+            c, s50 = rec.get("close"), rec.get("sma50")
             if pd.notna(c) and pd.notna(s50) and not rec.get("split_cooldown_200d"):
                 valid_50 += 1
                 if c > s50:
                     above_50 += 1
-            if pd.notna(r1):
-                rets.append(float(r1))
         breadth_50dma[dt] = (above_50 / valid_50) if valid_50 > 0 else 0.50
-        if rets:
-            ew_val *= 1.0 + float(np.mean(rets))
-        ew_levels.append(ew_val)
-
-    ew_series = pd.Series(ew_levels, index=sorted_dates, dtype=float)
 
     if bench_df.empty:
-        bench_df = pd.DataFrame({"close": ew_series})
+        fallback_eq = build_annual_rebal_ew_benchmark(adj_panel, sorted_dates, 100.0)
+        bench_df = pd.DataFrame({"close": fallback_eq})
         bench_df["sma50"] = bench_df["close"].rolling(50, min_periods=50).mean()
         bench_df["sma200"] = bench_df["close"].rolling(200, min_periods=200).mean()
 
@@ -636,10 +630,45 @@ def precompute_swing_dataset(
         by_date=by_date,
         bench_series=bench_df,
         breadth_50dma=breadth_50dma,
-        ew_index_close=ew_series,
+        adj_price_panel=adj_panel,
         sorted_dates=sorted_dates,
         split_anomalies=sorted(all_anomalies, key=lambda x: (x[1], x[0])),
     )
+
+
+def build_annual_rebal_ew_benchmark(
+    adj_panel: pd.DataFrame,
+    eval_dates: List[str],
+    starting_capital: float,
+    rebal_every_days: int = 252,
+) -> pd.Series:
+    """
+    Causal annually-rebalanced Equal-Weight Nifty 200 buy-and-hold benchmark.
+    Eliminates synthetic daily mean-reversion alpha from daily-rebalanced EW indices.
+    """
+    if adj_panel.empty or not eval_dates:
+        return pd.Series(dtype=float)
+
+    sub = adj_panel.reindex(eval_dates)
+    port_val = float(starting_capital)
+    units: Dict[str, float] = {}
+    values: List[float] = []
+
+    for i, dt in enumerate(eval_dates):
+        row = sub.loc[dt]
+        if units:
+            port_val = sum(u * float(row[s]) for s, u in units.items() if pd.notna(row[s]))
+
+        if i == 0 or (i % rebal_every_days == 0):
+            valid = row.dropna()
+            if not valid.empty:
+                slot = port_val / len(valid)
+                units = {str(s): slot / float(px) for s, px in valid.items() if float(px) > 0}
+                port_val = sum(u * float(row[s]) for s, u in units.items())
+
+        values.append(port_val)
+
+    return pd.Series(values, index=eval_dates, dtype=float)
 
 
 # =============================================================================
@@ -750,7 +779,6 @@ def scan_eod_candidates(
                 )
             )
 
-    # Rank highest 3-month Relative Strength leaders first
     candidates.sort(key=lambda x: x.rs63, reverse=True)
     return candidates
 
@@ -806,6 +834,8 @@ def simulate_swing_portfolio(
     pending_entries: List[EntryCandidate] = []
     trades: List[SwingTrade] = []
     equity_points: List[Tuple[str, float]] = []
+    daily_exposures: List[float] = []
+    daily_open_counts: List[int] = []
 
     skipped_chase = 0
     skipped_gap_down = 0
@@ -822,12 +852,10 @@ def simulate_swing_portfolio(
 
         if is_delivery:
             effective_buy_chg = pos.buy_charges
-            # SEBI 80/20 T+1 rule: 80% available immediately, 20% settles next trading morning
             hold_20 = round(0.20 * sell_val, 2)
             cash += (sell_val - sell_chg - hold_20)
             unsettled_cash += hold_20
         else:
-            # Same-day stop-out converts CNC buy to intraday; refund excess buy STT & stamp
             effective_buy_chg = calc_intraday_buy_charges(pos.entry_price * pos.qty)
             buy_refund = round(pos.buy_charges - effective_buy_chg, 2)
             cash += (sell_val - sell_chg + buy_refund)
@@ -836,6 +864,16 @@ def simulate_swing_portfolio(
         gross_pnl = (fill_exit - pos.entry_price) * pos.qty
         net_pnl = gross_pnl - total_chg
         denom_r = pos.one_r_price * pos.qty
+
+        # Separate winning vs losing trailing exits for unbiased diagnosis
+        final_reason = reason
+        if reason == "TRAIL_STOP":
+            final_reason = "TRAIL_STOP_WIN" if net_pnl > 0 else "TRAIL_STOP_LOSS"
+        elif reason == "TRAIL_STOP_GAP":
+            final_reason = "TRAIL_GAP_WIN" if net_pnl > 0 else "TRAIL_GAP_LOSS"
+        elif reason == "TRAIL_EMA20":
+            final_reason = "TRAIL_EMA20_WIN" if net_pnl > 0 else "TRAIL_EMA20_LOSS"
+
         hold_days = (
             datetime.strptime(exit_date, "%Y-%m-%d").date()
             - datetime.strptime(pos.entry_date, "%Y-%m-%d").date()
@@ -843,6 +881,7 @@ def simulate_swing_portfolio(
 
         mfe_r = max(0.0, (max(pos.highest_high, raw_exit) - pos.entry_price) / pos.one_r_price)
         mae_r = min(0.0, (min(pos.lowest_low, raw_exit) - pos.entry_price) / pos.one_r_price)
+        eff_risk_pct = (denom_r / pos.entry_equity * 100.0) if pos.entry_equity > 0 else 0.0
 
         trades.append(
             SwingTrade(
@@ -857,7 +896,8 @@ def simulate_swing_portfolio(
                 exit_price=round(fill_exit, 2),
                 qty=pos.qty,
                 sl_width_pct=round((pos.one_r_price / pos.entry_price) * 100.0, 2),
-                exit_reason=reason,
+                eff_risk_pct=round(eff_risk_pct, 2),
+                exit_reason=final_reason,
                 gross_pnl=round(gross_pnl, 2),
                 charges_inr=total_chg,
                 net_pnl=round(net_pnl, 2),
@@ -873,14 +913,11 @@ def simulate_swing_portfolio(
     for dt in eval_dates:
         day_map = dataset.by_date.get(dt, {})
 
-        # Release prior session's 20% T+1 CNC unsettled proceeds before Day T Open
         if unsettled_cash > 0.0:
             cash += unsettled_cash
             unsettled_cash = 0.0
 
-        # ------------------------------------------------------------------
         # STEP A: OPEN OF DAY T — Trailing exits, gap-down SLs, new entries
-        # ------------------------------------------------------------------
         for sym in list(open_positions.keys()):
             pos = open_positions[sym]
             bar = day_map.get(sym)
@@ -923,11 +960,9 @@ def simulate_swing_portfolio(
                     continue
 
                 raw_open = float(bar["open"])
-                # Upside chase guard
                 if raw_open > cand.signal_close * (1.0 + cfg.max_open_chase_pct):
                     skipped_chase += 1
                     continue
-                # Downside structural & gap-down guard (reject broken setups on Day T+1 Open)
                 if (
                     raw_open < cand.trigger_level
                     or raw_open < cand.signal_close * (1.0 - cfg.max_open_gap_down_pct)
@@ -948,7 +983,7 @@ def simulate_swing_portfolio(
 
                 risk_budget = prev_eod_equity * cfg.risk_per_trade_pct
                 max_notional = prev_eod_equity * cfg.max_slot_weight_pct
-                cash_usable = max(0.0, cash * 0.992)  # strictly spendable cash (excl. 20% T+1 hold)
+                cash_usable = max(0.0, cash * 0.992)
                 qty = int(min(risk_budget / one_r, max_notional / entry_px, cash_usable / entry_px))
                 while qty > 0 and (entry_px * qty + calc_delivery_buy_charges(entry_px * qty)) > cash:
                     qty -= 1
@@ -965,6 +1000,7 @@ def simulate_swing_portfolio(
                     industry=cand.industry,
                     entry_date=dt,
                     entry_price=entry_px,
+                    entry_equity=prev_eod_equity,
                     qty=qty,
                     buy_charges=buy_chg,
                     init_sl_price=sl_px,
@@ -980,9 +1016,7 @@ def simulate_swing_portfolio(
                     ind_counts[cand.industry] = ind_counts.get(cand.industry, 0) + 1
             pending_entries = []
 
-        # ------------------------------------------------------------------
         # STEP B: INTRABAR SL & EOD TRAIL UPDATE ON DAY T
-        # ------------------------------------------------------------------
         for sym in list(open_positions.keys()):
             pos = open_positions[sym]
             bar = day_map.get(sym)
@@ -1001,24 +1035,22 @@ def simulate_swing_portfolio(
             pos.lowest_low = min(pos.lowest_low, lo)
             pos.last_close = cl
 
-            # Ratchet Chandelier stop AFTER today's SL check (applies starting Day T+1)
             if cfg.exit_mode == "CHANDELIER" and pd.notna(bar.get("atr14")):
                 new_trail = pos.highest_close - cfg.chandelier_atr_mult * float(bar["atr14"])
                 if new_trail > pos.sl_price:
                     pos.sl_price = new_trail
             elif cfg.exit_mode == "EMA20_CLOSE" and pd.notna(bar.get("ema20")):
-                # Check on entry day too so failed day-1 reclaims exit cleanly on Day T+1 Open
                 if cl < float(bar["ema20"]):
                     pos.pending_exit_reason = "TRAIL_EMA20"
 
-        # Mark-to-market daily equity at Day T Close (includes 20% unsettled T+1 cash)
+        # Mark-to-market daily equity & invested exposure tracking
         mtm_val = sum(pos.qty * pos.last_close for pos in open_positions.values())
         prev_eod_equity = cash + unsettled_cash + mtm_val
         equity_points.append((dt, prev_eod_equity))
+        daily_exposures.append((mtm_val / prev_eod_equity * 100.0) if prev_eod_equity > 0 else 0.0)
+        daily_open_counts.append(len(open_positions))
 
-        # ------------------------------------------------------------------
         # STEP C: EOD SIGNAL SCAN ON DAY T CLOSE FOR DAY T+1 OPEN
-        # ------------------------------------------------------------------
         regime_ok = True
         if cfg.use_regime_filter and dt in dataset.bench_series.index:
             brow = dataset.bench_series.loc[dt]
@@ -1046,12 +1078,14 @@ def simulate_swing_portfolio(
         "sl_wide": skipped_sl_wide,
         "cash": skipped_cash,
         "split_exits": split_guard_exits,
+        "avg_exposure_pct": round(float(np.mean(daily_exposures)) if daily_exposures else 0.0, 1),
+        "avg_open_slots": round(float(np.mean(daily_open_counts)) if daily_open_counts else 0.0, 2),
     }
     return trades, eq_series, guards
 
 
 # =============================================================================
-# 7. METRICS, BENCHMARKS & MULTI-YEAR AUDIT REPORT
+# 7. METRICS, BENCHMARKS & MULTI-YEAR DIAGNOSTIC AUDIT REPORT
 # =============================================================================
 
 def equity_stats(eq: pd.Series) -> Dict[str, float]:
@@ -1093,27 +1127,43 @@ def split_three_periods_return(eq: pd.Series) -> Tuple[float, float, float]:
     return round(p1, 1), round(p2, 1), round(p3, 1)
 
 
-def summarize_swing_run(name: str, trades: List[SwingTrade], eq: pd.Series) -> dict:
+def _calc_pf(df: pd.DataFrame) -> float:
+    if df.empty:
+        return 0.0
+    wins = df.loc[df["net_pnl"] > 0, "net_pnl"].sum()
+    losses = abs(df.loc[df["net_pnl"] <= 0, "net_pnl"].sum())
+    if losses == 0:
+        return 99.9 if wins > 0 else 0.0
+    return round(float(wins / losses), 2)
+
+
+def summarize_swing_run(
+    name: str,
+    trades: List[SwingTrade],
+    eq: pd.Series,
+    avg_exposure_pct: float = 100.0,
+) -> dict:
     es = equity_stats(eq)
     y1, y2, y3 = split_three_periods_return(eq)
 
     if not trades:
         return {
-            "Strategy": name, "N": 0, "WR%": 0.0, "NetPF": 0.0, "ExpR": 0.0,
-            "HoldD": 0.0, "CAGR%": es["cagr_pct"], "MaxDD%": es["max_dd_pct"],
-            "Sharpe": es["sharpe"], "Y1%": y1, "Y2%": y2, "Y3%": y3, "ChgRs": 0.0,
+            "Strategy": name, "N": 0, "WR%": 0.0, "NetPF": 0.0, "RealPF": 0.0,
+            "ExpR": 0.0, "Exp%": avg_exposure_pct, "HoldD": 0.0,
+            "CAGR%": es["cagr_pct"], "MaxDD%": es["max_dd_pct"],
+            "Sharpe": es["sharpe"], "Y1%": y1, "Y2%": y2, "Y3%": y3,
         }
 
     df = pd.DataFrame([asdict(t) for t in trades])
-    wins = df[df["net_pnl"] > 0]
-    losses = df[df["net_pnl"] <= 0]
-    pf = wins["net_pnl"].sum() / abs(losses["net_pnl"].sum()) if not losses.empty and losses["net_pnl"].sum() < 0 else 99.9
+    closed = df[df["exit_reason"] != "END_OF_TEST"]
     return {
         "Strategy": name,
         "N": len(df),
-        "WR%": round((len(wins) / len(df)) * 100.0, 1),
-        "NetPF": round(float(pf), 2),
+        "WR%": round(float((df["net_pnl"] > 0).mean() * 100.0), 1),
+        "NetPF": _calc_pf(df),
+        "RealPF": _calc_pf(closed),
         "ExpR": round(float(df["net_r"].mean()), 3),
+        "Exp%": avg_exposure_pct,
         "HoldD": round(float(df["hold_days"].mean()), 1),
         "CAGR%": es["cagr_pct"],
         "MaxDD%": es["max_dd_pct"],
@@ -1121,7 +1171,6 @@ def summarize_swing_run(name: str, trades: List[SwingTrade], eq: pd.Series) -> d
         "Y1%": y1,
         "Y2%": y2,
         "Y3%": y3,
-        "ChgRs": round(float(df["charges_inr"].sum()), 0),
     }
 
 
@@ -1135,6 +1184,7 @@ def print_detailed_report(
     if not trades:
         print(f"\n[{cfg.name}] 0 trades generated.")
         return
+
     df = pd.DataFrame([asdict(t) for t in trades])
     csv_path = out_dir / f"swing_trades_{cfg.name.lower()}.csv"
     df.to_csv(csv_path, index=False)
@@ -1144,6 +1194,16 @@ def print_detailed_report(
     eq_pnl = float(eq.iloc[-1] - cfg.starting_capital)
     reconcile_diff = abs(eq_pnl - ledger_pnl)
 
+    closed = df[df["exit_reason"] != "END_OF_TEST"]
+    eot = df[df["exit_reason"] == "END_OF_TEST"]
+    closed_pnl = float(closed["net_pnl"].sum())
+    eot_pnl = float(eot["net_pnl"].sum())
+    closed_pf = _calc_pf(closed)
+    closed_exp_r = float(closed["net_r"].mean()) if not closed.empty else 0.0
+
+    wins = df[df["net_pnl"] > 0]
+    losses = df[df["net_pnl"] <= 0]
+
     print(f"\n--- Detailed Audit: {cfg.name} ({eq.index[0]} -> {eq.index[-1]}) ---")
     print(
         f"Capital Rs {cfg.starting_capital:,.0f} -> Rs {eq.iloc[-1]:,.0f} "
@@ -1152,11 +1212,29 @@ def print_detailed_report(
     )
     print(
         f"Trades: {len(df)} | WR: {(df['net_pnl']>0).mean()*100:.1f}% | "
-        f"Avg SL: {df['sl_width_pct'].mean():.2f}% | Avg Hold: {df['hold_days'].mean():.1f}d | "
-        f"Charges: Rs {df['charges_inr'].sum():,.0f} (Avg Rs {df['charges_inr'].mean():.1f}/trade)"
+        f"Avg SL: {df['sl_width_pct'].mean():.2f}% | EffRisk: {df['eff_risk_pct'].mean():.2f}%eq | "
+        f"Exposure: {guards['avg_exposure_pct']:.1f}% ({guards['avg_open_slots']:.2f}/{cfg.max_positions} slots) | "
+        f"Charges: Rs {df['charges_inr'].sum():,.0f} (Rs {df['charges_inr'].mean():.1f}/tr)"
     )
     print(
-        f"Guards Skipped -> Chase: {guards['chase']} | GapDown/Broken: {guards['gap_down']} | "
+        f"Realized vs EOT -> Closed ({len(closed)}): Rs {closed_pnl:+,.0f} "
+        f"(PF {closed_pf:.2f}, Exp {closed_exp_r:+.3f}R) | Open EOT ({len(eot)}): Rs {eot_pnl:+,.0f}"
+    )
+
+    if not wins.empty and not losses.empty:
+        win_mfe = float(wins["mfe_r"].median())
+        win_net = float(wins["net_r"].median())
+        win_giveback = float((wins["mfe_r"] - wins["net_r"]).median())
+        loss_hit_1r = float((losses["mfe_r"] >= 1.0).mean() * 100.0)
+        loss_hit_15r = float((losses["mfe_r"] >= 1.5).mean() * 100.0)
+        print(
+            f"MFE Giveback    -> Winners ({len(wins)}): Med MFE {win_mfe:.2f}R -> Net {win_net:.2f}R "
+            f"(Giveback {win_giveback:.2f}R) | Losers ({len(losses)}): {loss_hit_1r:.0f}% hit >=1R, "
+            f"{loss_hit_15r:.0f}% hit >=1.5R"
+        )
+
+    print(
+        f"Guards Skipped  -> Chase: {guards['chase']} | GapDown/Broken: {guards['gap_down']} | "
         f"Wide-SL: {guards['sl_wide']} | Cash/T+1: {guards['cash']}"
     )
     split_exits = guards.get("split_exits") or []
@@ -1203,10 +1281,6 @@ def main() -> None:
     dataset = precompute_swing_dataset(raw_data, bench_symbol=bench_sym)
     eval_dates = get_eval_dates(dataset, eval_years=args.eval_years)
     print(f"Evaluation window: {eval_dates[0]} -> {eval_dates[-1]} ({len(eval_dates)} trading days)")
-    if dataset.split_anomalies:
-        preview = ", ".join(f"{s}@{d}({g:+.1f}%)" for s, d, g in dataset.split_anomalies[:15])
-        more = f" (+{len(dataset.split_anomalies) - 15} more)" if len(dataset.split_anomalies) > 15 else ""
-        print(f"Corporate-action guard detected {len(dataset.split_anomalies)} >30% gap(s): {preview}{more}")
 
     base = SwingConfig(
         starting_capital=args.capital,
@@ -1223,28 +1297,39 @@ def main() -> None:
     ]
 
     summary_rows: List[dict] = []
+    total_split_guard_exits = 0
     for cfg in configs:
         trades, eq, guards = simulate_swing_portfolio(dataset, industry_map, cfg, eval_years=args.eval_years)
-        summary_rows.append(summarize_swing_run(cfg.name, trades, eq))
+        total_split_guard_exits += len(guards.get("split_exits") or [])
+        summary_rows.append(
+            summarize_swing_run(cfg.name, trades, eq, avg_exposure_pct=float(guards["avg_exposure_pct"]))
+        )
         print_detailed_report(cfg, trades, eq, guards, out_dir)
 
     if bench_sym and not dataset.bench_series.empty:
         b_eq = dataset.bench_series["close"].reindex(eval_dates).ffill().dropna()
         if len(b_eq) >= 2:
             b_eq = b_eq / float(b_eq.iloc[0]) * args.capital
-            summary_rows.append(summarize_swing_run(f"BENCH_{bench_sym}", [], b_eq))
+            summary_rows.append(summarize_swing_run(f"BENCH_{bench_sym}", [], b_eq, avg_exposure_pct=100.0))
 
-    ew_eq = dataset.ew_index_close.reindex(eval_dates).ffill().dropna()
-    if len(ew_eq) >= 2:
-        ew_eq = ew_eq / float(ew_eq.iloc[0]) * args.capital
-        summary_rows.append(summarize_swing_run("BENCH_EW_NIFTY200", [], ew_eq))
+    ew_ann_eq = build_annual_rebal_ew_benchmark(
+        dataset.adj_price_panel, eval_dates, starting_capital=args.capital, rebal_every_days=252
+    )
+    if len(ew_ann_eq) >= 2:
+        summary_rows.append(summarize_swing_run("BENCH_EW_ANNUAL", [], ew_ann_eq, avg_exposure_pct=100.0))
 
     sum_df = pd.DataFrame(summary_rows)
     sum_csv = out_dir / "swing_summary_3y.csv"
     sum_df.to_csv(sum_csv, index=False)
 
     print("\n================ 3-YEAR NIFTY 200 SWING VALIDATOR SUMMARY ================")
-    print("NOTE: Uses current Nifty 200 constituents; compare against BENCH_EW_NIFTY200 to control for survivorship.")
+    if dataset.split_anomalies:
+        preview = ", ".join(f"{s}@{d}({g:+.1f}%)" for s, d, g in dataset.split_anomalies[:10])
+        more = f" (+{len(dataset.split_anomalies) - 10} more)" if len(dataset.split_anomalies) > 10 else ""
+        print(f"Data Hygiene : {len(dataset.split_anomalies)} >30% gap(s) masked ({preview}{more}) | SPLIT_GUARD exits: {total_split_guard_exits}")
+    else:
+        print(f"Data Hygiene : 0 >30% overnight gaps detected across {len(raw_data)} symbols | SPLIT_GUARD exits: 0")
+    print("NOTE: Compare against BENCH_EW_ANNUAL (causal annual rebalance) to control for survivorship.")
     print(sum_df.to_string(index=False))
     print(f"\nSaved summary: {sum_csv}")
     print("==========================================================================\n")
