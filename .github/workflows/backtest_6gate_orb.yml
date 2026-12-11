@@ -12,6 +12,9 @@ on:
       offline_cache:
         description: "Use cached 5m CSVs only (true/false)"
         default: "false"
+      baseline_csv:
+        description: "Path to Nifty 200 baseline CSV"
+        default: "data/nifty200_baseline.csv"
 
 jobs:
   backtest:
@@ -23,7 +26,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
       - name: Install dependencies
         run: pip install smartapi-python pyotp logzero websocket-client pandas numpy requests
@@ -51,8 +53,8 @@ jobs:
       - name: Run Causal 6-Gate Backtest
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
-          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE || secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_PIN || secrets.ANGEL_MPIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
         run: |
           OFFLINE_FLAG=""
@@ -60,6 +62,7 @@ jobs:
             OFFLINE_FLAG="--offline-cache"
           fi
           python validate_6gate_orb.py \
+            --baseline-csv "${{ github.event.inputs.baseline_csv }}" \
             --days "${{ github.event.inputs.days }}" \
             --eval-trading-days "${{ github.event.inputs.eval_trading_days }}" \
             $OFFLINE_FLAG
