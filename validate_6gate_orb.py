@@ -6,12 +6,13 @@ Guarantees:
   1. Full Nifty 200 universe (symbol, token, industry) read from data/nifty200_baseline.csv.
   2. IST-anchored incremental SmartAPI cache: excludes unfinished sessions (<15:45 IST)
      and only advances cache_meta.json when every chunk succeeds cleanly.
-  3. Chart parity: continuous Wilder ATR 14 and Volume SMA 20; daily-resetting HLC3 VWAP;
+  3. Chart parity: continuous Wilder ATR 14, EMA 20, and Volume SMA 20; daily-resetting HLC3 VWAP;
      14-day trailing MEDIAN 15m volume for TOD-RVOL; corporate-action ADR masking.
   4. Execution realism: next-bar Open + 0.05% slippage, 0.30% chase & PDH/PDL open guards,
-     60% close-strength wick filter, gap-through SL fills, conservative SL-first tie-breaking,
-     slot cap enforced after sizing/chase checks, hard 15:10 IST exit, 2026 Angel One charges.
-  5. Reusable core: `evaluate_6_gates()` is isolated for Step 2 (live Telegram alert bot).
+     60% close-strength wick filter, gap-through SL fills, next-bar Open trailing exits,
+     conservative SL-first tie-breaking, hard 15:10 IST exit, 2026 Angel One charges.
+  5. Diagnostic mode (`--diagnose`): baseline trade slicing (time/rank/ADR/RVOL/MFE-MAE)
+     plus a controlled single-variable ablation matrix with First-Half / Second-Half OOS split.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import json
 import os
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -81,6 +82,16 @@ class StrategyConfig:
     vol_sma_period: int = 20
     target_r_multiple: float = 2.0
 
+    # Structural levers for controlled `--diagnose` ablations (defaults = exact baseline)
+    direction_filter: str = "BOTH"          # "BOTH", "LONG_ONLY", "SHORT_ONLY"
+    require_prior_session_extreme: bool = True
+    use_breadth_filter: bool = False        # causal 09:30 Nifty 200 breadth alignment
+    breadth_long_min: float = 0.55
+    breadth_short_max: float = 0.45
+    sl_mode: str = "FLOOR_ATR"              # "FLOOR_ATR", "ADR_MULT", "ORB_OPP"
+    sl_adr_mult: float = 0.35               # used only when sl_mode == "ADR_MULT"
+    exit_mode: str = "FIXED_R"              # "FIXED_R", "TRAIL_VWAP", "TRAIL_EMA20"
+
     # Capital, Sizing & Friction
     starting_capital: float = 100_000.0
     risk_per_trade_inr: float = 1_000.0
@@ -100,6 +111,7 @@ class GateSignal:
     signal_bar_time: pd.Timestamp
     signal_close: float
     atr14: float
+    ema20: float
     vol_ratio: float
     adr_consumed: float
     scanner_rank: int
@@ -112,6 +124,7 @@ class GateSignal:
     adr_pct: float
     session_high_at_signal: float
     session_low_at_signal: float
+    eff_room_pct: float
 
 
 @dataclass
@@ -131,13 +144,15 @@ class TradeRecord:
     qty: int
     one_r_price: float
     sl_width_pct: float
-    sl_binding_rule: str    # "FLOOR_0.82%" or "ATR_14"
-    exit_reason: str        # "TARGET_2R", "STOP_LOSS", "STOP_LOSS_GAP", "TIME_1510"
+    sl_binding_rule: str
+    exit_reason: str
     gross_pnl: float
     charges_inr: float
     net_pnl: float
     gross_r: float
     net_r: float
+    mfe_r: float
+    mae_r: float
     adr_consumed_at_signal: float
     vol_ratio_at_signal: float
 
@@ -153,6 +168,17 @@ class OpenPosition:
     one_r_price: float
     sl_width_pct: float
     sl_binding_rule: str
+    max_fav_price: float
+    max_adv_price: float
+    pending_trail_exit: Optional[str] = None
+
+
+@dataclass
+class PrecomputedDataset:
+    prepared: Dict[str, pd.DataFrame]
+    daily_snapshots: Dict[str, Dict[str, dict]]
+    breadth_0930: Dict[str, float]
+    sorted_dates: List[str]
 
 
 # =============================================================================
@@ -380,7 +406,6 @@ def load_or_fetch_universe_data(
     )
 
     end_d = last_closed_session_date_ist()
-    # Extra 40 calendar days ensures >=25 trading days of warmup before eval window
     start_d = end_d - timedelta(days=lookback_calendar_days + 40)
     req_from_str = start_d.strftime("%Y-%m-%d")
     req_to_str = end_d.strftime("%Y-%m-%d")
@@ -516,6 +541,7 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     # Continuous cross-session indicators (matches Angel One / TradingView)
     frame["atr14"] = wilder_atr(frame["high"], frame["low"], frame["close"], cfg.atr_period)
     frame["vol_sma20"] = frame["volume"].rolling(cfg.vol_sma_period, min_periods=cfg.vol_sma_period).mean()
+    frame["ema20"] = frame["close"].ewm(span=20, adjust=False).mean()
 
     # Daily-resetting intraday VWAP (HLC3)
     tp = (frame["high"] + frame["low"] + frame["close"]) / 3.0
@@ -524,11 +550,12 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     cum_tpv = tpv.groupby(frame["date"]).cumsum()
     frame["vwap"] = np.where(cum_vol > 0, cum_tpv / cum_vol, np.nan)
 
-    # Causal running session extremes (up to current bar AND strictly prior to current bar)
+    # Causal running session extremes + prior bar close (for fresh-cross ORB checks)
     frame["session_high"] = frame.groupby("date")["high"].cummax()
     frame["session_low"] = frame.groupby("date")["low"].cummin()
     frame["prior_session_high"] = frame.groupby("date")["session_high"].shift(1)
     frame["prior_session_low"] = frame.groupby("date")["session_low"].shift(1)
+    frame["prev_bar_close"] = frame.groupby("date")["close"].shift(1)
 
     # Daily OHLC from 5m bars (safe across both 15:15 and 15:30 CAS regimes)
     daily = frame.groupby("date").agg(
@@ -544,7 +571,7 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
         (daily["day_open"] - daily["prev_close"]).abs() / daily["prev_close"] * 100.0
     )
 
-    # Audit Fix #5: mask corporate-action / split jump days before rolling ADR 14
+    # Mask corporate-action / split jump days before rolling ADR 14
     raw_day_range_pct = (daily["day_high"] - daily["day_low"]) / daily["prev_close"] * 100.0
     daily["day_range_pct"] = np.where(
         daily["open_gap_abs_pct"] > cfg.max_corp_action_gap_pct,
@@ -569,7 +596,6 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
         orb_vwap=("vwap", "last"),
         orb_bar_count=("close", "count"),
     )
-    # Exact Scan_nifty200_morning.py parity: trailing 14-day MEDIAN 15m volume (shifted 1 day)
     orb_daily["med_15m_vol"] = (
         orb_daily["orb_vol"]
         .rolling(cfg.adr_lookback_days, min_periods=min_adr_obs)
@@ -588,9 +614,70 @@ def prepare_symbol_frame(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     return frame.merge(daily_ref, left_on="date", right_index=True, how="left")
 
 
+def precompute_dataset(
+    raw_data: Dict[str, pd.DataFrame],
+    cfg: StrategyConfig,
+) -> PrecomputedDataset:
+    """Prepares all symbols once so `--diagnose` can test 15+ variants in seconds."""
+    prepared: Dict[str, pd.DataFrame] = {}
+    daily_snapshots: Dict[str, Dict[str, dict]] = {}
+    all_dates = set()
+
+    snapshot_cols = [
+        "orb_close", "orb_vwap", "prev_close", "adr_pct", "tod_rvol_0930",
+        "orb_vol", "orh", "orl", "pdh", "pdl", "orb_bar_count", "open_gap_abs_pct",
+    ]
+
+    for sym, df in raw_data.items():
+        p = prepare_symbol_frame(df, cfg)
+        if p.empty:
+            continue
+        prepared[sym] = p
+        first_rows = p.groupby("date", sort=False)[snapshot_cols].first()
+        for dt_str, row in first_rows.iterrows():
+            all_dates.add(dt_str)
+            daily_snapshots.setdefault(dt_str, {})[sym] = row.to_dict()
+
+    # Causal 09:30 IST Nifty 200 breadth (% of valid stocks trading above PrevClose at 09:30)
+    breadth_0930: Dict[str, float] = {}
+    for dt_str, day_map in daily_snapshots.items():
+        valid = 0
+        green = 0
+        for row in day_map.values():
+            oc, pc = row.get("orb_close"), row.get("prev_close")
+            if pd.notna(oc) and pd.notna(pc) and pc > 0:
+                valid += 1
+                if oc > pc:
+                    green += 1
+        breadth_0930[dt_str] = (green / valid) if valid > 0 else 0.50
+
+    return PrecomputedDataset(
+        prepared=prepared,
+        daily_snapshots=daily_snapshots,
+        breadth_0930=breadth_0930,
+        sorted_dates=sorted(all_dates),
+    )
+
+
 # =============================================================================
 # 6. EXACT Scan_nifty200_morning.py SCREENER + PURE 6-GATE EVALUATOR
 # =============================================================================
+
+def effective_level_room_pct(cfg: StrategyConfig, adr_pct: float, orb_range_pct: float) -> float:
+    """
+    Scales required PDH/PDL runway with stop width * target R so wider-stop
+    or higher-R ablations aren't unfairly trapped under nearby walls.
+    Matches exact 1.70% on baseline (0.82% * 2.0 + 0.06% = 1.70%).
+    """
+    if cfg.exit_mode != "FIXED_R":
+        return cfg.min_level_room_pct
+    est_sl_pct = cfg.min_sl_floor_pct * 100.0
+    if cfg.sl_mode == "ADR_MULT":
+        est_sl_pct = max(est_sl_pct, adr_pct * cfg.sl_adr_mult)
+    elif cfg.sl_mode == "ORB_OPP":
+        est_sl_pct = max(est_sl_pct, orb_range_pct)
+    return max(cfg.min_level_room_pct, round(est_sl_pct * cfg.target_r_multiple + 0.06, 2))
+
 
 def check_level_runway(
     is_long: bool,
@@ -599,17 +686,18 @@ def check_level_runway(
     pdh: float,
     pdl: float,
     cfg: StrategyConfig,
+    min_room_pct: float,
 ) -> bool:
     """Exact copy of Scan_nifty200_morning.py PDH/PDL runway check."""
     if is_long:
         if pdh > high > 0:
             room_pct = (pdh - high) / high * 100.0
-            return (room_pct <= cfg.confluence_pct) or (room_pct >= cfg.min_level_room_pct)
+            return (room_pct <= cfg.confluence_pct) or (room_pct >= min_room_pct)
         return True
 
     if 0 < pdl < low:
         room_pct = (low - pdl) / low * 100.0
-        return (room_pct <= cfg.confluence_pct) or (room_pct >= cfg.min_level_room_pct)
+        return (room_pct <= cfg.confluence_pct) or (room_pct >= min_room_pct)
     return True
 
 
@@ -618,6 +706,7 @@ def build_causal_daily_watchlist(
     industry_map: Dict[str, str],
     trade_date: str,
     cfg: StrategyConfig,
+    day_breadth: float = 0.50,
 ) -> Tuple[List[Tuple[str, str, str, int, float]], int]:
     """
     Runs Scan_nifty200_morning.py causally at 09:30 IST for `trade_date`.
@@ -668,16 +757,28 @@ def build_causal_daily_watchlist(
             continue
 
         is_long = chg_pct > 0
+        if cfg.direction_filter == "LONG_ONLY" and not is_long:
+            continue
+        if cfg.direction_filter == "SHORT_ONLY" and is_long:
+            continue
+        if cfg.use_breadth_filter:
+            if is_long and day_breadth < cfg.breadth_long_min:
+                continue
+            if (not is_long) and day_breadth > cfg.breadth_short_max:
+                continue
+
         if cfg.require_atp_alignment:
             atp_ok = (ltp >= atp) if is_long else (ltp <= atp)
             if not atp_ok:
                 continue
 
-        if not check_level_runway(is_long, high, low, pdh, pdl, cfg):
+        orb_range_pct = (high - low) / prev_close * 100.0 if high >= low else 0.0
+        eff_room = effective_level_room_pct(cfg, adr_pct, orb_range_pct)
+        if not check_level_runway(is_long, high, low, pdh, pdl, cfg, eff_room):
             continue
 
         move_adr = abs(chg_pct) / adr_pct
-        range_adr = ((high - low) / prev_close * 100.0) / adr_pct if high >= low else 0.0
+        range_adr = orb_range_pct / adr_pct
         if move_adr > cfg.max_move_adr_ratio or range_adr > cfg.max_orb_adr_ratio:
             continue
 
@@ -723,8 +824,8 @@ def evaluate_6_gates(
 
     required = (
         bar["vwap"], bar["pdh"], bar["pdl"], bar["orh"], bar["orl"],
-        bar["prev_close"], bar["adr_pct"], bar["atr14"], bar["vol_sma20"],
-        bar["prior_session_high"], bar["prior_session_low"],
+        bar["prev_close"], bar["adr_pct"], bar["atr14"], bar["ema20"], bar["vol_sma20"],
+        bar["prior_session_high"], bar["prior_session_low"], bar["prev_bar_close"],
     )
     if any(pd.isna(v) for v in required) or bar["adr_pct"] <= 0 or bar["vol_sma20"] <= 0:
         return None
@@ -751,17 +852,27 @@ def evaluate_6_gates(
 
     vwap, pdh, pdl = float(bar["vwap"]), float(bar["pdh"]), float(bar["pdl"])
     orh, orl = float(bar["orh"]), float(bar["orl"])
+    ema20 = float(bar["ema20"])
     prev_sh, prev_sl = float(bar["prior_session_high"]), float(bar["prior_session_low"])
+    prev_bar_c = float(bar["prev_bar_close"])
+
+    orb_range_pct = (orh - orl) / prev_close * 100.0 if orh >= orl else 0.0
+    eff_room = effective_level_room_pct(cfg, adr_pct, orb_range_pct)
 
     if bias == "LONG":
         close_strength = (c - l) / bar_range
-        pdh_ok = (c > pdh) or ((pdh - c) / c * 100.0 >= cfg.min_level_room_pct)
-        if not (c > o and close_strength >= cfg.min_close_strength and c > vwap and c > orh and c > prev_sh and pdh_ok):
+        pdh_ok = (c > pdh) or ((pdh - c) / c * 100.0 >= eff_room)
+        # Either break prior session high OR (in 18_NO_PRIOR_SH) execute a fresh ORH cross
+        breakout_ok = (c > prev_sh) if cfg.require_prior_session_extreme else (prev_bar_c <= orh)
+        ema_ok = (c > ema20) if cfg.exit_mode == "TRAIL_EMA20" else True
+        if not (c > o and close_strength >= cfg.min_close_strength and c > vwap and c > orh and breakout_ok and pdh_ok and ema_ok):
             return None
     elif bias == "SHORT":
         close_strength = (h - c) / bar_range
-        pdl_ok = (c < pdl) or (pdl <= 0) or ((c - pdl) / c * 100.0 >= cfg.min_level_room_pct)
-        if not (c < o and close_strength >= cfg.min_close_strength and c < vwap and c < orl and c < prev_sl and pdl_ok):
+        pdl_ok = (c < pdl) or (pdl <= 0) or ((c - pdl) / c * 100.0 >= eff_room)
+        breakout_ok = (c < prev_sl) if cfg.require_prior_session_extreme else (prev_bar_c >= orl)
+        ema_ok = (c < ema20) if cfg.exit_mode == "TRAIL_EMA20" else True
+        if not (c < o and close_strength >= cfg.min_close_strength and c < vwap and c < orl and breakout_ok and pdl_ok and ema_ok):
             return None
     else:
         return None
@@ -773,6 +884,7 @@ def evaluate_6_gates(
         signal_bar_time=bar["timestamp"],
         signal_close=c,
         atr14=float(bar["atr14"]),
+        ema20=ema20,
         vol_ratio=vol_ratio,
         adr_consumed=adr_consumed,
         scanner_rank=scanner_rank,
@@ -785,6 +897,7 @@ def evaluate_6_gates(
         adr_pct=adr_pct,
         session_high_at_signal=sh,
         session_low_at_signal=sl,
+        eff_room_pct=eff_room,
     )
 
 
@@ -792,40 +905,53 @@ def evaluate_6_gates(
 # 7. CAUSAL PORTFOLIO BACKTEST ENGINE
 # =============================================================================
 
-def run_backtest(
-    raw_data: Dict[str, pd.DataFrame],
+def compute_stop_distance(entry_px: float, sig: GateSignal, cfg: StrategyConfig) -> Tuple[float, str]:
+    floor_dist = entry_px * cfg.min_sl_floor_pct
+    atr_dist = sig.atr14
+
+    if cfg.sl_mode == "ADR_MULT":
+        adr_dist = entry_px * (sig.adr_pct / 100.0) * cfg.sl_adr_mult
+        candidates = [
+            (floor_dist, f"FLOOR_{cfg.min_sl_floor_pct * 100:.2f}%"),
+            (atr_dist, "ATR_14"),
+            (adr_dist, f"ADR_{cfg.sl_adr_mult:.2f}x"),
+        ]
+        return max(candidates, key=lambda x: x[0])
+
+    if cfg.sl_mode == "ORB_OPP":
+        orb_dist = (entry_px - sig.orl) if sig.direction == "LONG" else (sig.orh - entry_px)
+        candidates = [
+            (floor_dist, f"FLOOR_{cfg.min_sl_floor_pct * 100:.2f}%"),
+            (atr_dist, "ATR_14"),
+            (max(0.0, orb_dist), "ORB_OPP"),
+        ]
+        return max(candidates, key=lambda x: x[0])
+
+    if floor_dist >= atr_dist:
+        return floor_dist, f"FLOOR_{cfg.min_sl_floor_pct * 100:.2f}%"
+    return atr_dist, "ATR_14"
+
+
+def get_eval_dates(dataset: PrecomputedDataset, cfg: StrategyConfig, test_days: int) -> List[str]:
+    warmup_cutoff = cfg.adr_lookback_days + 1
+    if len(dataset.sorted_dates) <= warmup_cutoff:
+        raise RuntimeError(
+            f"Only {len(dataset.sorted_dates)} trading days loaded; need > {warmup_cutoff} for 14-day warmup."
+        )
+    warmed_dates = dataset.sorted_dates[warmup_cutoff:]
+    if test_days <= 0 or len(warmed_dates) <= test_days:
+        return warmed_dates
+    return warmed_dates[-test_days:]
+
+
+def simulate_portfolio(
+    dataset: PrecomputedDataset,
     industry_map: Dict[str, str],
     cfg: StrategyConfig,
     test_days: int,
 ) -> Tuple[List[TradeRecord], Dict[str, float]]:
-    prepared: Dict[str, pd.DataFrame] = {}
-    daily_snapshots: Dict[str, Dict[str, dict]] = {}
-    all_dates = set()
-
-    snapshot_cols = [
-        "orb_close", "orb_vwap", "prev_close", "adr_pct", "tod_rvol_0930",
-        "orb_vol", "orh", "orl", "pdh", "pdl", "orb_bar_count", "open_gap_abs_pct",
-    ]
-
-    for sym, df in raw_data.items():
-        p = prepare_symbol_frame(df, cfg)
-        if p.empty:
-            continue
-        prepared[sym] = p
-        first_rows = p.groupby("date", sort=False)[snapshot_cols].first()
-        for dt_str, row in first_rows.iterrows():
-            all_dates.add(dt_str)
-            daily_snapshots.setdefault(dt_str, {})[sym] = row.to_dict()
-
-    sorted_dates = sorted(all_dates)
-    warmup_cutoff = cfg.adr_lookback_days + 1
-    if len(sorted_dates) <= warmup_cutoff:
-        raise RuntimeError(
-            f"Only {len(sorted_dates)} trading days loaded; need > {warmup_cutoff} for 14-day warmup."
-        )
-
-    warmed_dates = sorted_dates[warmup_cutoff:]
-    eval_dates = warmed_dates[-test_days:] if len(warmed_dates) > test_days else warmed_dates
+    eval_dates = get_eval_dates(dataset, cfg, test_days)
+    target_label = f"TARGET_{cfg.target_r_multiple:g}R"
 
     trades: List[TradeRecord] = []
     days_with_candidates = 0
@@ -835,8 +961,9 @@ def run_backtest(
     skipped_sizing_count = 0
 
     for trade_date in eval_dates:
+        day_breadth = dataset.breadth_0930.get(trade_date, 0.50)
         watchlist, clean_passed = build_causal_daily_watchlist(
-            daily_snapshots, industry_map, trade_date, cfg
+            dataset.daily_snapshots, industry_map, trade_date, cfg, day_breadth=day_breadth
         )
         total_clean_qualified += clean_passed
         if not watchlist:
@@ -850,7 +977,7 @@ def run_backtest(
         watch_meta: Dict[str, Tuple[str, str, int]] = {}
 
         for sym, ind, bias, rank, _ in watchlist:
-            sub = prepared[sym][prepared[sym]["date"] == trade_date]
+            sub = dataset.prepared[sym][dataset.prepared[sym]["date"] == trade_date]
             bar_dict = {row["hhmm"]: row for _, row in sub.iterrows()}
             day_bars[sym] = bar_dict
             day_times.update(bar_dict.keys())
@@ -866,9 +993,17 @@ def run_backtest(
             if pos.signal.direction == "LONG":
                 fill_exit = raw_exit * (1.0 - cfg.slippage_pct_per_side)
                 gross_pnl = (fill_exit - pos.entry_price) * pos.qty
+                fav_px = max(pos.max_fav_price, raw_exit)
+                adv_px = min(pos.max_adv_price, raw_exit)
+                mfe_r = (fav_px - pos.entry_price) / pos.one_r_price if pos.one_r_price > 0 else 0.0
+                mae_r = (adv_px - pos.entry_price) / pos.one_r_price if pos.one_r_price > 0 else 0.0
             else:
                 fill_exit = raw_exit * (1.0 + cfg.slippage_pct_per_side)
                 gross_pnl = (pos.entry_price - fill_exit) * pos.qty
+                fav_px = min(pos.max_fav_price, raw_exit)
+                adv_px = max(pos.max_adv_price, raw_exit)
+                mfe_r = (pos.entry_price - fav_px) / pos.one_r_price if pos.one_r_price > 0 else 0.0
+                mae_r = (pos.entry_price - adv_px) / pos.one_r_price if pos.one_r_price > 0 else 0.0
 
             charges = calculate_angel_one_intraday_charges(
                 pos.entry_price, fill_exit, pos.qty, pos.signal.direction
@@ -899,6 +1034,8 @@ def run_backtest(
                     net_pnl=round(net_pnl, 2),
                     gross_r=round(gross_pnl / denom_r, 3) if denom_r > 0 else 0.0,
                     net_r=round(net_pnl / denom_r, 3) if denom_r > 0 else 0.0,
+                    mfe_r=round(max(0.0, mfe_r), 3),
+                    mae_r=round(min(0.0, mae_r), 3),
                     adr_consumed_at_signal=round(pos.signal.adr_consumed, 3),
                     vol_ratio_at_signal=round(pos.signal.vol_ratio, 2),
                 )
@@ -924,7 +1061,6 @@ def run_backtest(
                         skipped_chase_count += 1
                         continue
 
-                    # Audit Fix #4: open-chase + confluent PDH/PDL structural guard
                     if sig.direction == "LONG":
                         if raw_open > sig.signal_close * (1.0 + cfg.max_open_chase_pct):
                             skipped_chase_count += 1
@@ -932,11 +1068,14 @@ def run_backtest(
                         if raw_open <= sig.vwap or raw_open <= sig.orh:
                             skipped_chase_count += 1
                             continue
+                        if cfg.exit_mode == "TRAIL_EMA20" and raw_open <= sig.ema20:
+                            skipped_chase_count += 1
+                            continue
                         if sig.signal_close > sig.pdh:
                             pdh_open_ok = raw_open > sig.pdh
                         else:
                             pdh_open_ok = (raw_open > sig.pdh) or (
-                                (sig.pdh - raw_open) / raw_open * 100.0 >= cfg.min_level_room_pct
+                                (sig.pdh - raw_open) / raw_open * 100.0 >= sig.eff_room_pct
                             )
                         if not pdh_open_ok:
                             skipped_chase_count += 1
@@ -949,25 +1088,24 @@ def run_backtest(
                         if raw_open >= sig.vwap or raw_open >= sig.orl:
                             skipped_chase_count += 1
                             continue
+                        if cfg.exit_mode == "TRAIL_EMA20" and raw_open >= sig.ema20:
+                            skipped_chase_count += 1
+                            continue
                         if sig.pdl > 0:
                             if sig.signal_close < sig.pdl:
                                 pdl_open_ok = raw_open < sig.pdl
                             else:
                                 pdl_open_ok = (raw_open < sig.pdl) or (
-                                    (raw_open - sig.pdl) / raw_open * 100.0 >= cfg.min_level_room_pct
+                                    (raw_open - sig.pdl) / raw_open * 100.0 >= sig.eff_room_pct
                                 )
                             if not pdl_open_ok:
                                 skipped_chase_count += 1
                                 continue
                         entry_px = raw_open * (1.0 - cfg.slippage_pct_per_side)
 
-                    floor_dist = entry_px * cfg.min_sl_floor_pct
-                    if floor_dist >= sig.atr14:
-                        one_r = floor_dist
-                        binding = f"FLOOR_{cfg.min_sl_floor_pct * 100:.2f}%"
-                    else:
-                        one_r = sig.atr14
-                        binding = "ATR_14"
+                    one_r, binding = compute_stop_distance(entry_px, sig, cfg)
+                    if one_r <= 0:
+                        continue
 
                     if sig.direction == "LONG":
                         sl_px = entry_px - one_r
@@ -992,12 +1130,14 @@ def run_backtest(
                         one_r_price=one_r,
                         sl_width_pct=one_r / entry_px,
                         sl_binding_rule=binding,
+                        max_fav_price=entry_px,
+                        max_adv_price=entry_px,
                     )
                     traded_symbols_today.add(sig.symbol)
                     daily_trades_count += 1
                 pending_signals = []
 
-            # Step B: Manage open positions (gap-through SL penalty; conservative target fill; SL-first)
+            # Step B: Manage open positions (SL-first; next-bar Open fills for trailing exits)
             for sym in list(open_positions.keys()):
                 pos = open_positions[sym]
                 bar = day_bars[sym].get(hhmm)
@@ -1010,33 +1150,60 @@ def run_backtest(
                     del open_positions[sym]
                     continue
 
-                hi, lo = float(bar["high"]), float(bar["low"])
+                if pos.pending_trail_exit is not None:
+                    close_position(pos, hhmm, bar_open, pos.pending_trail_exit)
+                    del open_positions[sym]
+                    continue
+
+                hi, lo, cl = float(bar["high"]), float(bar["low"]), float(bar["close"])
+                exited = False
+
                 if pos.signal.direction == "LONG":
                     if hhmm != pos.entry_bar and bar_open <= pos.sl_price:
                         close_position(pos, hhmm, bar_open, "STOP_LOSS_GAP")
-                        del open_positions[sym]
-                    elif hhmm != pos.entry_bar and bar_open >= pos.target_price:
-                        close_position(pos, hhmm, pos.target_price, "TARGET_2R")
-                        del open_positions[sym]
+                        exited = True
+                    elif cfg.exit_mode == "FIXED_R" and hhmm != pos.entry_bar and bar_open >= pos.target_price:
+                        close_position(pos, hhmm, pos.target_price, target_label)
+                        exited = True
                     elif lo <= pos.sl_price:
                         close_position(pos, hhmm, pos.sl_price, "STOP_LOSS")
+                        exited = True
+                    elif cfg.exit_mode == "FIXED_R" and hi >= pos.target_price:
+                        close_position(pos, hhmm, pos.target_price, target_label)
+                        exited = True
+
+                    if exited:
                         del open_positions[sym]
-                    elif hi >= pos.target_price:
-                        close_position(pos, hhmm, pos.target_price, "TARGET_2R")
-                        del open_positions[sym]
+                    else:
+                        pos.max_fav_price = max(pos.max_fav_price, hi)
+                        pos.max_adv_price = min(pos.max_adv_price, lo)
+                        if cfg.exit_mode == "TRAIL_VWAP" and pd.notna(bar["vwap"]) and cl < float(bar["vwap"]):
+                            pos.pending_trail_exit = "TRAIL_VWAP"
+                        elif cfg.exit_mode == "TRAIL_EMA20" and pd.notna(bar["ema20"]) and cl < float(bar["ema20"]):
+                            pos.pending_trail_exit = "TRAIL_EMA20"
                 else:
                     if hhmm != pos.entry_bar and bar_open >= pos.sl_price:
                         close_position(pos, hhmm, bar_open, "STOP_LOSS_GAP")
-                        del open_positions[sym]
-                    elif hhmm != pos.entry_bar and bar_open <= pos.target_price:
-                        close_position(pos, hhmm, pos.target_price, "TARGET_2R")
-                        del open_positions[sym]
+                        exited = True
+                    elif cfg.exit_mode == "FIXED_R" and hhmm != pos.entry_bar and bar_open <= pos.target_price:
+                        close_position(pos, hhmm, pos.target_price, target_label)
+                        exited = True
                     elif hi >= pos.sl_price:
                         close_position(pos, hhmm, pos.sl_price, "STOP_LOSS")
+                        exited = True
+                    elif cfg.exit_mode == "FIXED_R" and lo <= pos.target_price:
+                        close_position(pos, hhmm, pos.target_price, target_label)
+                        exited = True
+
+                    if exited:
                         del open_positions[sym]
-                    elif lo <= pos.target_price:
-                        close_position(pos, hhmm, pos.target_price, "TARGET_2R")
-                        del open_positions[sym]
+                    else:
+                        pos.max_fav_price = min(pos.max_fav_price, lo)
+                        pos.max_adv_price = max(pos.max_adv_price, hi)
+                        if cfg.exit_mode == "TRAIL_VWAP" and pd.notna(bar["vwap"]) and cl > float(bar["vwap"]):
+                            pos.pending_trail_exit = "TRAIL_VWAP"
+                        elif cfg.exit_mode == "TRAIL_EMA20" and pd.notna(bar["ema20"]) and cl > float(bar["ema20"]):
+                            pos.pending_trail_exit = "TRAIL_EMA20"
 
             # Step C: Queue ALL valid signals sorted by scanner_rank (slot cap enforced in Step A)
             if daily_trades_count < cfg.max_trades_per_day and cfg.first_signal_bar <= hhmm <= cfg.last_signal_bar:
@@ -1070,8 +1237,56 @@ def run_backtest(
 
 
 # =============================================================================
-# 8. AUDIT REPORT & CSV EXPORT
+# 8. AUDIT REPORT, METRICS & `--diagnose` ENGINE (WITH H1/H2 OOS SPLIT)
 # =============================================================================
+
+def summarize_trades(trades: List[TradeRecord]) -> Dict[str, float]:
+    if not trades:
+        return {
+            "n": 0, "long_n": 0, "short_n": 0, "wr_pct": 0.0,
+            "gross_pf": 0.0, "net_pf": 0.0, "gross_r": 0.0, "net_r": 0.0,
+            "exp_r": 0.0, "net_pnl": 0.0, "dd_r": 0.0, "max_streak": 0,
+            "avg_sl_pct": 0.0, "avg_chg_inr": 0.0,
+        }
+
+    df = pd.DataFrame([asdict(t) for t in trades])
+    n = len(df)
+    wins = df[df["net_pnl"] > 0]
+    losses = df[df["net_pnl"] <= 0]
+
+    g_prof = df.loc[df["gross_pnl"] > 0, "gross_pnl"].sum()
+    g_loss = abs(df.loc[df["gross_pnl"] <= 0, "gross_pnl"].sum())
+    n_prof = wins["net_pnl"].sum()
+    n_loss = abs(losses["net_pnl"].sum())
+
+    cum_r = df["net_r"].cumsum()
+    dd_r = float((cum_r - cum_r.cummax()).min())
+
+    streak, max_streak = 0, 0
+    for pnl in df["net_pnl"]:
+        if pnl <= 0:
+            streak += 1
+            max_streak = max(max_streak, streak)
+        else:
+            streak = 0
+
+    return {
+        "n": int(n),
+        "long_n": int((df["direction"] == "LONG").sum()),
+        "short_n": int((df["direction"] == "SHORT").sum()),
+        "wr_pct": round((len(wins) / n) * 100.0, 1),
+        "gross_pf": round(g_prof / g_loss, 2) if g_loss > 0 else 99.9,
+        "net_pf": round(n_prof / n_loss, 2) if n_loss > 0 else 99.9,
+        "gross_r": round(float(df["gross_r"].sum()), 2),
+        "net_r": round(float(df["net_r"].sum()), 2),
+        "exp_r": round(float(df["net_r"].mean()), 3),
+        "net_pnl": round(float(df["net_pnl"].sum()), 2),
+        "dd_r": round(dd_r, 2),
+        "max_streak": int(max_streak),
+        "avg_sl_pct": round(float(df["sl_width_pct"].mean()), 2),
+        "avg_chg_inr": round(float(df["charges_inr"].mean()), 2),
+    }
+
 
 def print_audit_report(trades: List[TradeRecord], diag: Dict[str, float], out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1094,43 +1309,23 @@ def print_audit_report(trades: List[TradeRecord], diag: Dict[str, float], out_di
     csv_path = out_dir / "trades_6gate_orb.csv"
     df.to_csv(csv_path, index=False)
 
-    n = len(df)
-    wins = df[df["net_pnl"] > 0]
-    losses = df[df["net_pnl"] <= 0]
-    win_rate = (len(wins) / n) * 100.0
-
-    gross_profit = df.loc[df["gross_pnl"] > 0, "gross_pnl"].sum()
-    gross_loss = abs(df.loc[df["gross_pnl"] <= 0, "gross_pnl"].sum())
-    gross_pf = gross_profit / gross_loss if gross_loss > 0 else float("inf")
-
-    net_profit = wins["net_pnl"].sum()
-    net_loss = abs(losses["net_pnl"].sum())
-    net_pf = net_profit / net_loss if net_loss > 0 else float("inf")
-
-    cum_r = df["net_r"].cumsum()
-    dd_r = (cum_r - cum_r.cummax()).min()
+    s = summarize_trades(trades)
     cum_inr = df["net_pnl"].cumsum()
-    dd_inr = (cum_inr - cum_inr.cummax()).min()
-
-    streak, max_streak = 0, 0
-    for pnl in df["net_pnl"]:
-        if pnl <= 0:
-            streak += 1
-            max_streak = max(max_streak, streak)
-        else:
-            streak = 0
+    dd_inr = float((cum_inr - cum_inr.cummax()).min())
+    wins = int((df["net_pnl"] > 0).sum())
+    losses = len(df) - wins
 
     print(f"Period          : {df['date'].min()} -> {df['date'].max()} ({df['date'].nunique()} traded days)")
-    print(f"Total Trades    : {n}  (Long: {(df['direction']=='LONG').sum()} | Short: {(df['direction']=='SHORT').sum()})")
-    print(f"Win Rate (Net)  : {win_rate:.1f}%  ({len(wins)}W / {len(losses)}L)")
-    print(f"Gross PnL / R   : Rs {df['gross_pnl'].sum():,.2f}  ({df['gross_r'].sum():+.2f} R) | Gross PF: {gross_pf:.2f}")
-    print(f"Total Charges   : Rs {df['charges_inr'].sum():,.2f}  (Avg Rs {df['charges_inr'].mean():.2f}/trade)")
-    print(f"Net PnL / R     : Rs {df['net_pnl'].sum():,.2f}  ({df['net_r'].sum():+.2f} R) | Net PF  : {net_pf:.2f}")
-    print(f"Expectancy      : {df['net_r'].mean():+.3f} R/trade")
-    print(f"Max Drawdown    : Rs {dd_inr:,.2f}  ({dd_r:.2f} R) | Max Loss Streak: {max_streak}")
+    print(f"Total Trades    : {s['n']}  (Long: {s['long_n']} | Short: {s['short_n']})")
+    print(f"Win Rate (Net)  : {s['wr_pct']:.1f}%  ({wins}W / {losses}L)")
+    print(f"Gross PnL / R   : Rs {df['gross_pnl'].sum():,.2f}  ({s['gross_r']:+.2f} R) | Gross PF: {s['gross_pf']:.2f}")
+    print(f"Total Charges   : Rs {df['charges_inr'].sum():,.2f}  (Avg Rs {s['avg_chg_inr']:.2f}/trade)")
+    print(f"Net PnL / R     : Rs {s['net_pnl']:,.2f}  ({s['net_r']:+.2f} R) | Net PF  : {s['net_pf']:.2f}")
+    print(f"Expectancy      : {s['exp_r']:+.3f} R/trade")
+    print(f"Max Drawdown    : Rs {dd_inr:,.2f}  ({s['dd_r']:.2f} R) | Max Loss Streak: {s['max_streak']}")
     print(
-        f"Avg 1R SL Width : {df['sl_width_pct'].mean():.2f}%  "
-        f"(Floor bound: {(df['sl_binding_rule']!='ATR_14').mean()*100:.1f}%)"
+        f"Avg 1R SL Width : {s['avg_sl_pct']:.2f}%  "
+        f"(Floor bound: {(df['sl_binding_rule'].str.startswith('FLOOR_')).mean()*100:.1f}%)"
     )
     print("\nExit Breakdown:")
     print(df.groupby("exit_reason")[["net_pnl", "net_r"]].agg(["count", "sum", "mean"]).to_string())
@@ -1138,6 +1333,146 @@ def print_audit_report(trades: List[TradeRecord], diag: Dict[str, float], out_di
     print(df.groupby("direction")[["net_pnl", "net_r"]].agg(["count", "sum", "mean"]).to_string())
     print(f"\nSaved trade ledger: {csv_path}")
     print("=================================================================\n")
+
+
+def _print_slice_table(df: pd.DataFrame, group_col: str, title: str) -> None:
+    print(f"\n-- {title} --")
+    rows = []
+    for key, grp in df.groupby(group_col, observed=True):
+        n = len(grp)
+        wr = (grp["net_pnl"] > 0).mean() * 100.0
+        rows.append({
+            "Bucket": str(key),
+            "N": n,
+            "WR%": round(wr, 1),
+            "NetR": round(float(grp["net_r"].sum()), 2),
+            "ExpR": round(float(grp["net_r"].mean()), 3),
+        })
+    print(pd.DataFrame(rows).to_string(index=False))
+
+
+def run_diagnostic_suite(
+    dataset: PrecomputedDataset,
+    industry_map: Dict[str, str],
+    base_cfg: StrategyConfig,
+    test_days: int,
+    out_dir: Path,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eval_dates = get_eval_dates(dataset, base_cfg, test_days)
+    mid = len(eval_dates) // 2
+    h1_dates = set(eval_dates[:mid])
+    h2_dates = set(eval_dates[mid:])
+
+    base_trades, base_diag = simulate_portfolio(dataset, industry_map, base_cfg, test_days)
+    print_audit_report(base_trades, base_diag, out_dir)
+
+    if base_trades:
+        df = pd.DataFrame([asdict(t) for t in base_trades])
+        print("================ PART A: BASELINE TRADE ANATOMY ================")
+
+        def _time_bucket(hhmm: str) -> str:
+            if hhmm <= "09:55":
+                return "09:30-09:55"
+            if hhmm <= "10:25":
+                return "10:00-10:25"
+            return "10:30-11:25"
+
+        df["time_bucket"] = df["signal_bar"].map(_time_bucket)
+        _print_slice_table(df, "time_bucket", "Signal Time Window")
+
+        df["rank_bucket"] = df["scanner_rank"].map(lambda r: f"Rank #{r}" if r <= 2 else "Rank #3-5")
+        _print_slice_table(df, "rank_bucket", "09:30 Scanner Rank")
+
+        df["adr_bucket"] = pd.cut(
+            df["adr_consumed_at_signal"],
+            bins=[0.0, 0.55, 0.75, 1.05],
+            labels=["<=0.55x", "0.55-0.75x", "0.75-1.00x"],
+            include_lowest=True,
+        )
+        _print_slice_table(df, "adr_bucket", "ADR Consumed at Signal")
+
+        df["vol_bucket"] = pd.cut(
+            df["vol_ratio_at_signal"],
+            bins=[1.0, 1.5, 2.5, np.inf],
+            labels=["1.0-1.5x", "1.5-2.5x", ">2.5x"],
+            include_lowest=True,
+        )
+        _print_slice_table(df, "vol_bucket", "5m Volume / SMA20")
+
+        stops = df[df["exit_reason"].str.startswith("STOP_LOSS")]
+        if not stops.empty:
+            reached_05 = (stops["mfe_r"] >= 0.50).sum()
+            reached_10 = (stops["mfe_r"] >= 1.00).sum()
+            reached_15 = (stops["mfe_r"] >= 1.50).sum()
+            print("\n-- Stop-Out MFE Check (Did losers run in profit first?) --")
+            print(
+                f"Total SL Exits: {len(stops)} | "
+                f"MFE>=0.5R: {reached_05} ({reached_05/len(stops)*100:.0f}%) | "
+                f"MFE>=1.0R: {reached_10} ({reached_10/len(stops)*100:.0f}%) | "
+                f"MFE>=1.5R: {reached_15} ({reached_15/len(stops)*100:.0f}%) | "
+                f"Median MFE: {stops['mfe_r'].median():.2f}R"
+            )
+        wins = df[df["net_pnl"] > 0]
+        if not wins.empty:
+            print(
+                f"Winning Trades: {len(wins)} | "
+                f"Median MAE: {wins['mae_r'].median():.2f}R | "
+                f"Worst MAE: {wins['mae_r'].min():.2f}R"
+            )
+
+    variants: List[Tuple[str, StrategyConfig]] = [
+        ("00_BASELINE", base_cfg),
+        ("01_LONG_ONLY", replace(base_cfg, direction_filter="LONG_ONLY")),
+        ("02_SHORT_ONLY", replace(base_cfg, direction_filter="SHORT_ONLY")),
+        ("03_BREADTH_55_45", replace(base_cfg, use_breadth_filter=True, breadth_long_min=0.55, breadth_short_max=0.45)),
+        ("04_SL_FLOOR_1.00%", replace(base_cfg, min_sl_floor_pct=0.0100)),
+        ("05_SL_FLOOR_1.25%", replace(base_cfg, min_sl_floor_pct=0.0125)),
+        ("06_SL_FLOOR_1.50%", replace(base_cfg, min_sl_floor_pct=0.0150)),
+        ("07_SL_ADR_0.35x", replace(base_cfg, sl_mode="ADR_MULT", sl_adr_mult=0.35)),
+        ("08_SL_ADR_0.45x", replace(base_cfg, sl_mode="ADR_MULT", sl_adr_mult=0.45)),
+        ("09_SL_ORB_OPP", replace(base_cfg, sl_mode="ORB_OPP")),
+        ("10_TGT_1.5R", replace(base_cfg, target_r_multiple=1.5)),
+        ("11_TGT_2.5R", replace(base_cfg, target_r_multiple=2.5)),
+        ("12_TGT_3.0R", replace(base_cfg, target_r_multiple=3.0)),
+        ("13_TRAIL_VWAP", replace(base_cfg, exit_mode="TRAIL_VWAP")),
+        ("14_TRAIL_EMA20", replace(base_cfg, exit_mode="TRAIL_EMA20")),
+        ("15_WIN_0930_1015", replace(base_cfg, last_signal_bar="10:10")),
+        ("16_WIN_0930_1030", replace(base_cfg, last_signal_bar="10:25")),
+        ("17_TOP2_RANK", replace(base_cfg, top_n_watchlist=2)),
+        ("18_FRESH_ORB_CROSS", replace(base_cfg, require_prior_session_extreme=False)),
+    ]
+
+    summary_rows: List[dict] = []
+    for name, v_cfg in variants:
+        v_trades, _ = simulate_portfolio(dataset, industry_map, v_cfg, test_days)
+        m = summarize_trades(v_trades)
+        h1_m = summarize_trades([t for t in v_trades if t.date in h1_dates])
+        h2_m = summarize_trades([t for t in v_trades if t.date in h2_dates])
+        summary_rows.append({
+            "Variant": name,
+            "N": m["n"],
+            "WR%": m["wr_pct"],
+            "NetPF": m["net_pf"],
+            "NetR": m["net_r"],
+            "H1_R": h1_m["net_r"],
+            "H2_R": h2_m["net_r"],
+            "ExpR": m["exp_r"],
+            "DD_R": m["dd_r"],
+            "SL%": m["avg_sl_pct"],
+        })
+
+    sum_df = pd.DataFrame(summary_rows)
+    diag_csv = out_dir / "diagnose_summary.csv"
+    sum_df.to_csv(diag_csv, index=False)
+
+    print(
+        f"\n================ PART B: ABLATIONS (H1: {eval_dates[0]}..{eval_dates[mid-1]} | "
+        f"H2: {eval_dates[mid]}..{eval_dates[-1]}) ================"
+    )
+    print(sum_df.to_string(index=False))
+    print(f"\nSaved ablation matrix to: {diag_csv}")
+    print("===================================================================\n")
 
 
 # =============================================================================
@@ -1151,10 +1486,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Causal Nifty 200 6-Gate 5m ORB Backtester")
     parser.add_argument("--baseline-csv", type=str, default="data/nifty200_baseline.csv")
     parser.add_argument("--days", type=int, default=120, help="Trailing calendar days to sync")
-    parser.add_argument("--eval-trading-days", type=int, default=60, help="Trading days to score after warmup")
+    parser.add_argument("--eval-trading-days", type=int, default=100, help="Trading days to score after warmup (0=all)")
     parser.add_argument("--cache-dir", type=str, default="data_cache/nifty200_5m")
     parser.add_argument("--out-dir", type=str, default="results")
     parser.add_argument("--offline-cache", action="store_true", help="Skip SmartAPI calls and use cached CSVs only")
+    parser.add_argument("--diagnose", action="store_true", help="Run baseline trade anatomy + single-variable ablations")
     args = parser.parse_args()
 
     cfg = StrategyConfig()
@@ -1168,9 +1504,14 @@ def main() -> None:
         lookback_calendar_days=args.days,
         offline_cache=args.offline_cache,
     )
-    print(f"Running causal 09:30 screener + 6-gate simulation across {len(raw_data)} symbols...")
-    trades, diag = run_backtest(raw_data, industry_map, cfg, test_days=args.eval_trading_days)
-    print_audit_report(trades, diag, Path(args.out_dir))
+    print(f"Precomputing chart-parity indicators across {len(raw_data)} symbols...")
+    dataset = precompute_dataset(raw_data, cfg)
+
+    if args.diagnose:
+        run_diagnostic_suite(dataset, industry_map, cfg, test_days=args.eval_trading_days, out_dir=Path(args.out_dir))
+    else:
+        trades, diag = simulate_portfolio(dataset, industry_map, cfg, test_days=args.eval_trading_days)
+        print_audit_report(trades, diag, Path(args.out_dir))
 
 
 if __name__ == "__main__":
