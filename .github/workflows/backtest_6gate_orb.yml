@@ -1,0 +1,97 @@
+name: Backtest 6-Gate Nifty 200 ORB
+
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Trailing calendar days to fetch"
+        default: "120"
+      eval_trading_days:
+        description: "Trading days to evaluate after warmup"
+        default: "60"
+      offline_cache:
+        description: "Use cached 5m CSVs only (true/false)"
+        default: "false"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install smartapi-python pyotp logzero websocket-client pandas numpy requests
+
+      - name: Restore 5m SmartAPI Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data_cache/nifty200_5m
+          key: nifty200-5m-v2-d${{ github.event.inputs.days }}-restore
+          restore-keys: |
+            nifty200-5m-v2-d${{ github.event.inputs.days }}-
+            nifty200-5m-v2-
+
+      - name: Snapshot Pre-Run Cache Hash
+        id: pre_hash
+        run: |
+          META="data_cache/nifty200_5m/cache_meta.json"
+          if [ -f "$META" ]; then
+            HASH=$(sha256sum "$META" | cut -c1-12)
+          else
+            HASH="none"
+          fi
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      - name: Run Causal 6-Gate Backtest
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: |
+          OFFLINE_FLAG=""
+          if [ "${{ github.event.inputs.offline_cache }}" = "true" ]; then
+            OFFLINE_FLAG="--offline-cache"
+          fi
+          python validate_6gate_orb.py \
+            --days "${{ github.event.inputs.days }}" \
+            --eval-trading-days "${{ github.event.inputs.eval_trading_days }}" \
+            $OFFLINE_FLAG
+
+      - name: Detect Cache Update
+        id: post_hash
+        if: always()
+        run: |
+          META="data_cache/nifty200_5m/cache_meta.json"
+          if [ -f "$META" ]; then
+            HASH=$(sha256sum "$META" | cut -c1-12)
+          else
+            HASH="none"
+          fi
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+          if [ "$HASH" != "none" ] && [ "$HASH" != "${{ steps.pre_hash.outputs.hash }}" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Updated 5m Cache Only When Changed
+        if: always() && steps.post_hash.outputs.changed == 'true' && github.event.inputs.offline_cache != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: data_cache/nifty200_5m
+          key: nifty200-5m-v2-d${{ github.event.inputs.days }}-${{ steps.post_hash.outputs.hash }}
+
+      - name: Upload Backtest Trade Ledger
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backtest-6gate-orb-results
+          path: results/trades_6gate_orb.csv
+          if-no-files-found: ignore
