@@ -2,8 +2,8 @@
 """
 Tactical ETF Rotation v2.1.2 — Production NSE Backtester & FIFO Tax Validator
 =============================================================================
-Includes all v2.1.1 + v2.1.2 audit patches, aligned core warmup anchoring,
-FY 2026-27 Section 87A marginal relief, and a 7-test --self-test suite.
+Includes all audit patches (#1-#7), ±5% kept-sleeve swap guard, raw pre-backfill
+data-span auditing, Turnover & Exit-Cause rollups, and an 8-test --self-test suite.
 
 Dependencies: pandas, numpy (optional: yfinance for --fetch-yf)
 """
@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -28,6 +28,15 @@ import pandas as pd
 EQUITY_ETFS = ["NIFTYBEES", "JUNIORBEES", "MID150BEES", "MOM30IETF"]
 DEFENSIVE_ETFS = ["GOLDBEES", "LIQUIDCASE"]
 ALL_ETFS = EQUITY_ETFS + DEFENSIVE_ETFS
+
+SHORT_NAMES: Dict[str, str] = {
+    "NIFTYBEES": "NIF",
+    "JUNIORBEES": "JUN",
+    "MID150BEES": "MID",
+    "MOM30IETF": "MOM",
+    "GOLDBEES": "GLD",
+    "LIQUIDCASE": "LIQ",
+}
 
 TAX_BUCKET: Dict[str, str] = {
     "NIFTYBEES": "equity",
@@ -85,6 +94,7 @@ class StrategyConfig:
     held_sma_buffer: float = 0.02
     hysteresis_gap: float = 0.25
     drift_band: float = 0.10
+    kept_sleeve_tolerance: float = 0.05   # Fix #1: Skip micro-trims on kept sleeves within ±5%
     gold_cap: float = 0.50
     ltcg_buffer_min_days: int = 320
     ltcg_buffer_min_gain: float = 0.05
@@ -96,6 +106,18 @@ class StrategyConfig:
     epi_100: bool = False                 # False => 80% T+1 / 20% T+2 SEBI delivery margin split
     include_mom30: bool = True
     cash_reserve_pct: float = 0.005
+
+
+@dataclass
+class RawSpanInfo:
+    ticker: str
+    first_bar: Optional[str]
+    last_bar: Optional[str]
+    bars: int
+    missing_close: int
+    missing_open: int
+    worst_1d_drop_pct: Optional[float]
+    note: str = "-"
 
 
 # =============================================================================
@@ -310,13 +332,6 @@ class FIFOTaxEngine:
         return absorbed
 
     def compute_fy_tax(self, commit: bool = False) -> float:
-        """
-        Statutory FY 2026-27 tax engine supporting:
-          - flat_30: 30% marginal slab on Gold/Liquid STCG, Rs 0 unexhausted basic exemption
-          - new_regime_zero_other: Progressive FY 2026-27 New Regime slabs on Gold/Liquid STCG,
-            unexhausted Rs 4L basic exemption absorbing special-rate gains, and Section 87A
-            rebate + marginal relief strictly on normal slab tax around Rs 12L total income.
-        """
         g = self.fy_gains
         pos_eq_st = max(0.0, g["eq_stcg"])
         pos_eq_lt = max(0.0, g["eq_ltcg"])
@@ -379,7 +394,7 @@ class FIFOTaxEngine:
             if cur_stcl > 1e-6:
                 q_stcl.append((self.current_fy, cur_stcl))
 
-        # 5) Compute Normal + Special-Rate Tax cleanly under selected regime
+        # 5) Compute Normal + Special-Rate Tax
         normal_inc = pos_au_st + pos_lq_st
         if self.cfg.tax_regime == "flat_30":
             slab_tax = 0.30 * normal_inc
@@ -389,13 +404,11 @@ class FIFOTaxEngine:
         else:
             total_income = normal_inc + pos_eq_st + pos_au_lt + pos_eq_lt
             slab_tax = calc_new_regime_fy2627_slab_tax(normal_inc)
-            # Section 87A rebate + marginal relief strictly against normal slab tax
             if total_income <= 1_200_000.0:
                 slab_tax = max(0.0, slab_tax - min(60_000.0, slab_tax))
             else:
                 slab_tax = min(slab_tax, max(0.0, total_income - 1_200_000.0))
 
-            # Unexhausted Rs 4L basic exemption absorbs special-rate gains (highest rate first)
             unexhausted_basic = max(0.0, 400_000.0 - normal_inc)
             u = min(unexhausted_basic, pos_eq_st); pos_eq_st -= u; unexhausted_basic -= u
             u = min(unexhausted_basic, pos_au_lt); pos_au_lt -= u; unexhausted_basic -= u
@@ -412,7 +425,6 @@ class FIFOTaxEngine:
         as_of: date,
         close_prices: Dict[str, float],
     ) -> Tuple[float, float]:
-        """Returns (exit_friction, net_incremental_tax); negative tax credits overpayments."""
         shadow = FIFOTaxEngine(
             cfg=self.cfg,
             lots={
@@ -446,7 +458,7 @@ class FIFOTaxEngine:
 
 
 # =============================================================================
-# 4. PORTFOLIO EXECUTION ENGINE (SEPARATED VALUATION VS EXECUTION PRICES)
+# 4. PORTFOLIO EXECUTION ENGINE (WITH ±5% KEPT-SLEEVE GUARD & TRADE LOGGING)
 # =============================================================================
 
 @dataclass
@@ -469,15 +481,18 @@ class BacktestResult:
     total_slippage: float
     total_tax_paid: float
     trades_count: int
+    signal_log: List[Dict[str, Any]] = field(default_factory=list)
+    fill_log: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class PortfolioSimulator:
-    def __init__(self, cfg: StrategyConfig) -> None:
+    def __init__(self, cfg: StrategyConfig, record_logs: bool = False) -> None:
         self.cfg = cfg
+        self.record_logs = record_logs
         self.tax = FIFOTaxEngine(cfg=cfg)
         self.free_cash: float = cfg.initial_capital
-        self.pending_t1_tax_cash: float = 0.0  # Earmarked for T+1 tax payout (excluded from tradable_nav)
-        self.pending_t2_cash: float = 0.0      # 20% SEBI delivery margin holdback (unlocks T+2)
+        self.pending_t1_tax_cash: float = 0.0
+        self.pending_t2_cash: float = 0.0
         self.pending_t2_buys: Optional[PendingBuyTranche] = None
         self.dp_charged_today: set = set()
 
@@ -490,6 +505,9 @@ class PortfolioSimulator:
         self.prefunded_cutoffs: set = set()
         self.prefunded_fy_ends: set = set()
 
+        self.signal_log: List[Dict[str, Any]] = []
+        self.fill_log: List[Dict[str, Any]] = []
+
     def _holdings_value(self, val_prices: Dict[str, float]) -> float:
         return sum(
             self.tax.held_qty(t) * val_prices[t]
@@ -498,7 +516,6 @@ class PortfolioSimulator:
         )
 
     def tradable_nav(self, val_prices: Dict[str, float]) -> float:
-        """Excludes illiquid ITR refunds AND cash earmarked for T+1 tax payment."""
         return self._holdings_value(val_prices) + self.free_cash + self.pending_t2_cash
 
     def total_nav(self, val_prices: Dict[str, float]) -> float:
@@ -513,6 +530,7 @@ class PortfolioSimulator:
         dt: date,
         immediate_cash_pct: float,
         to_t1_tax_bucket: bool = False,
+        reason: str = "REBAL",
     ) -> float:
         qty = min(qty, self.tax.held_qty(ticker))
         if qty <= 0 or np.isnan(ref_price) or ref_price <= 0:
@@ -521,14 +539,15 @@ class PortfolioSimulator:
         slip = SLIPPAGE_BPS[ticker] / 10_000.0
         exec_px = ref_price * (1.0 - slip)
         gross = qty * exec_px
-        self.total_slippage += qty * (ref_price - exec_px)
+        slip_rupees = qty * (ref_price - exec_px)
+        self.total_slippage += slip_rupees
 
         charge_dp = ticker not in self.dp_charged_today
         ch = calc_angel_one_charges(ticker, "SELL", gross, charge_dp_today=charge_dp)
         if charge_dp:
             self.dp_charged_today.add(ticker)
 
-        self.tax.record_sell(ticker, dt, qty, exec_px, ch.tax_deductible)
+        realized = self.tax.record_sell(ticker, dt, qty, exec_px, ch.tax_deductible)
 
         net_proceeds = gross - ch.total
         if net_proceeds < 0.0:
@@ -542,9 +561,30 @@ class PortfolioSimulator:
         self.total_charges += ch.total
         self.total_traded_value += gross
         self.trades_count += 1
+
+        if self.record_logs:
+            self.fill_log.append({
+                "Date": dt.isoformat(),
+                "Event": reason,
+                "Side": "SELL",
+                "Ticker": ticker,
+                "Qty": qty,
+                "ExecPx": round(exec_px, 2),
+                "Value": round(gross, 2),
+                "Charges": round(ch.total, 2),
+                "Slippage": round(slip_rupees, 2),
+                "RealizedPnL": round(realized, 2),
+            })
         return net_proceeds
 
-    def execute_buy(self, ticker: str, budget_rupees: float, ref_price: float, dt: date) -> float:
+    def execute_buy(
+        self,
+        ticker: str,
+        budget_rupees: float,
+        ref_price: float,
+        dt: date,
+        reason: str = "REBAL",
+    ) -> float:
         if budget_rupees <= 10.0 or np.isnan(ref_price) or ref_price <= 0:
             return 0.0
 
@@ -565,13 +605,28 @@ class PortfolioSimulator:
 
         gross = qty * exec_px
         ch = calc_angel_one_charges(ticker, "BUY", gross, charge_dp_today=False)
+        slip_rupees = qty * (exec_px - ref_price)
         self.free_cash -= (gross + ch.total)
-        self.total_slippage += qty * (exec_px - ref_price)
+        self.total_slippage += slip_rupees
         self.total_charges += ch.total
         self.total_traded_value += gross
         self.trades_count += 1
 
         self.tax.add_lot(ticker, dt, qty, exec_px, ch.tax_deductible)
+
+        if self.record_logs:
+            self.fill_log.append({
+                "Date": dt.isoformat(),
+                "Event": reason,
+                "Side": "BUY",
+                "Ticker": ticker,
+                "Qty": qty,
+                "ExecPx": round(exec_px, 2),
+                "Value": round(gross, 2),
+                "Charges": round(ch.total, 2),
+                "Slippage": round(slip_rupees, 2),
+                "RealizedPnL": 0.0,
+            })
         return gross + ch.total
 
     def unlock_settlements_and_fill(self, dt: date, exec_prices: Dict[str, float]) -> None:
@@ -592,7 +647,7 @@ class PortfolioSimulator:
                 for t, req in targets.items():
                     px = exec_prices.get(t, np.nan)
                     if req > 10.0 and not np.isnan(px) and px > 0:
-                        self.execute_buy(t, req * scale, px, dt)
+                        self.execute_buy(t, req * scale, px, dt, reason="T+2_FILL")
 
     def credit_matured_refunds(self, dt: date) -> None:
         still_pending = []
@@ -620,7 +675,10 @@ class PortfolioSimulator:
             px = exec_prices.get(def_t, np.nan)
             if held > 0 and not np.isnan(px) and px > 0:
                 est_qty = min(held, int(np.ceil((rem * 1.03) / px)))
-                raised += max(0.0, self.execute_sell(def_t, est_qty, px, dt, 1.0, to_t1_tax_bucket))
+                raised += max(
+                    0.0,
+                    self.execute_sell(def_t, est_qty, px, dt, 1.0, to_t1_tax_bucket, reason="TAX_SELL"),
+                )
 
         rem = shortfall - raised
         if rem > 1e-6:
@@ -637,7 +695,10 @@ class PortfolioSimulator:
                 for t, val in eq_vals.items():
                     share_need = rem * (val / tot_eq) * 1.04
                     est_qty = min(self.tax.held_qty(t), int(np.ceil(share_need / exec_prices[t])))
-                    raised += max(0.0, self.execute_sell(t, est_qty, exec_prices[t], dt, 1.0, to_t1_tax_bucket))
+                    raised += max(
+                        0.0,
+                        self.execute_sell(t, est_qty, exec_prices[t], dt, 1.0, to_t1_tax_bucket, reason="TAX_SELL"),
+                    )
         return raised
 
     def _converge_tax_cash(
@@ -667,17 +728,12 @@ class PortfolioSimulator:
         next_next_dt: Optional[date],
         exec_prices: Dict[str, float],
     ) -> None:
-        """
-        T-1 pre-funding for ALL quarterly Advance Tax cutoffs AND March 31 FY close,
-        followed by convergent settlement before commit=True & FY reset.
-        """
         fy = get_indian_fy(dt)
         if self.tax.current_fy is None:
             self.tax.reset_for_new_fy(fy)
 
         schedule = advance_tax_schedule_for_fy(fy)
 
-        # 1) T-1 Pre-funding for upcoming quarterly Advance Tax cutoffs
         if next_dt is not None:
             for cutoff, cum_frac in schedule:
                 key = (fy, cutoff)
@@ -687,7 +743,6 @@ class PortfolioSimulator:
                     if ytd_tax >= 10_000.0 or cutoff.month == 3:
                         self._converge_tax_cash(cum_frac, dt, exec_prices, to_t1_tax_bucket=True)
 
-        # 2) Quarterly Advance Tax payment on/after statutory cutoff
         for cutoff, cum_frac in schedule:
             key = (fy, cutoff)
             if dt >= cutoff and key not in self.paid_cutoffs:
@@ -701,7 +756,6 @@ class PortfolioSimulator:
                         self.tax.tax_paid_this_fy += paid
                         self.tax.total_tax_paid += paid
 
-        # 3) T-1 Pre-funding for March 31 FY-end residual tax (next_dt is final FY trading day)
         is_penultimate_fy_day = (
             next_dt is not None
             and next_next_dt is not None
@@ -712,7 +766,6 @@ class PortfolioSimulator:
             self.prefunded_fy_ends.add(fy)
             self._converge_tax_cash(1.00, dt, exec_prices, to_t1_tax_bucket=True)
 
-        # 4) Final FY-end settlement (converge any residual BEFORE commit=True)
         is_fy_end = (next_dt is not None) and (get_indian_fy(next_dt) > fy)
         if is_fy_end:
             self._converge_tax_cash(1.00, dt, exec_prices, to_t1_tax_bucket=False)
@@ -735,39 +788,67 @@ class PortfolioSimulator:
         exec_prices: Dict[str, float],
         val_prices: Dict[str, float],
         apply_drift_band: bool = True,
-    ) -> None:
-        """
-        Uses val_prices (never NaN for held assets) for NAV & drift math, and
-        exec_prices (strictly raw Open > 0) for actual fills—skipping any leg
-        whose live Open is missing on a glitch bar.
-        """
+        reason: str = "REBAL",
+    ) -> str:
         t_nav = self.tradable_nav(val_prices)
         if t_nav <= 0:
-            return
+            return "NO_OP"
 
         held_set = {t for t in ALL_ETFS if self.tax.held_qty(t) > 0}
         target_set = {t for t, w in target_weights.items() if w > 1e-6}
+        cash_weight = (self.free_cash + self.pending_t2_cash) / t_nav
+
         if apply_drift_band and held_set == target_set and len(target_set) > 0:
-            cash_weight = (self.free_cash + self.pending_t2_cash) / t_nav
             drifts = [
                 abs((self.tax.held_qty(t) * val_prices[t]) / t_nav - target_weights[t])
                 for t in target_set
                 if t in val_prices and not np.isnan(val_prices[t]) and val_prices[t] > 0
             ]
             if drifts and max(drifts) <= self.cfg.drift_band and cash_weight <= 0.05:
-                return
+                return f"HOLD(drift {max(drifts)*100:.1f}%)"
 
+        trades_before = self.trades_count
         deployable_nav = t_nav * (1.0 - self.cfg.cash_reserve_pct)
-        desired_rupees = {t: deployable_nav * target_weights.get(t, 0.0) for t in ALL_ETFS}
         current_rupees = {
             t: self.tax.held_qty(t) * val_prices.get(t, 0.0)
             for t in ALL_ETFS
             if not np.isnan(val_prices.get(t, np.nan))
         }
+
+        # Fix #1: Protect kept sleeves within ±5% of target weight from micro-trimming during swaps
+        locked_kept: set = set()
+        if apply_drift_band and self.cfg.kept_sleeve_tolerance > 0.0:
+            for t in (held_set & target_set):
+                cur_w = current_rupees.get(t, 0.0) / t_nav
+                if abs(cur_w - target_weights[t]) <= self.cfg.kept_sleeve_tolerance:
+                    locked_kept.add(t)
+            # If all targets are locked but surplus cash > 5% needs deployment, unlock to deploy
+            if locked_kept == target_set and cash_weight > 0.05:
+                locked_kept.clear()
+
+        # Allocate remaining deployable NAV across non-locked target sleeves
+        non_locked_targets = [t for t in target_set if t not in locked_kept]
+        locked_val = sum(current_rupees.get(t, 0.0) for t in locked_kept)
+        rem_deployable = max(0.0, deployable_nav - locked_val)
+        rem_target_w = sum(target_weights[t] for t in non_locked_targets)
+
+        desired_rupees: Dict[str, float] = {t: 0.0 for t in ALL_ETFS}
+        for t in locked_kept:
+            desired_rupees[t] = current_rupees.get(t, 0.0)
+        for t in non_locked_targets:
+            if rem_target_w > 1e-9:
+                raw_alloc = rem_deployable * (target_weights[t] / rem_target_w)
+                cap_alloc = deployable_nav * min(1.0, target_weights[t] + self.cfg.kept_sleeve_tolerance)
+                desired_rupees[t] = min(raw_alloc, cap_alloc)
+            else:
+                desired_rupees[t] = deployable_nav * target_weights[t]
+
         imm_pct = 1.0 if self.cfg.epi_100 else 0.80
 
-        # Step 1: Sells on T+1 (skip ticker only if its raw Open is invalid)
+        # Step 1: Sells on T+1 (kept sleeves inside ±5% are untouched)
         for t in ALL_ETFS:
+            if t in locked_kept:
+                continue
             px = exec_prices.get(t, np.nan)
             if np.isnan(px) or px <= 0:
                 continue
@@ -775,15 +856,17 @@ class PortfolioSimulator:
             if held == 0:
                 continue
             if target_weights.get(t, 0.0) <= 1e-6:
-                self.execute_sell(t, held, px, dt, immediate_cash_pct=imm_pct)
+                self.execute_sell(t, held, px, dt, immediate_cash_pct=imm_pct, reason=reason)
             elif current_rupees.get(t, 0.0) - desired_rupees[t] > px:
                 sell_qty = int((current_rupees[t] - desired_rupees[t]) // px)
                 if sell_qty > 0:
-                    self.execute_sell(t, sell_qty, px, dt, immediate_cash_pct=imm_pct)
+                    self.execute_sell(t, sell_qty, px, dt, immediate_cash_pct=imm_pct, reason=reason)
 
         # Step 2: Buys on T+1; queue 20% margin holdback for T+2
         buy_needs: Dict[str, float] = {}
         for t in ALL_ETFS:
+            if t in locked_kept:
+                continue
             px = exec_prices.get(t, np.nan)
             if np.isnan(px) or px <= 0:
                 continue
@@ -792,25 +875,25 @@ class PortfolioSimulator:
                 buy_needs[t] = need
 
         total_need = sum(buy_needs.values())
-        if total_need <= 0:
-            return
+        if total_need > 0:
+            t2_remaining: Dict[str, float] = {}
+            avail_today = max(0.0, self.free_cash)
+            scale_today = min(1.0, avail_today / total_need)
 
-        t2_remaining: Dict[str, float] = {}
-        avail_today = max(0.0, self.free_cash)
-        scale_today = min(1.0, avail_today / total_need)
+            for t, need in buy_needs.items():
+                spent = self.execute_buy(t, need * scale_today, exec_prices[t], dt, reason=reason)
+                rem = need - spent
+                if rem > exec_prices[t]:
+                    t2_remaining[t] = rem
 
-        for t, need in buy_needs.items():
-            spent = self.execute_buy(t, need * scale_today, exec_prices[t], dt)
-            rem = need - spent
-            if rem > exec_prices[t]:
-                t2_remaining[t] = rem
+            if t2_remaining and self.pending_t2_cash > 10.0:
+                self.pending_t2_buys = PendingBuyTranche(target_rupees=t2_remaining)
 
-        if t2_remaining and self.pending_t2_cash > 10.0:
-            self.pending_t2_buys = PendingBuyTranche(target_rupees=t2_remaining)
+        return reason if self.trades_count > trades_before else "NO_TRADES"
 
 
 # =============================================================================
-# 5. TACTICAL ETF ROTATION v2.1.2 SIGNAL ENGINE
+# 5. TACTICAL ETF ROTATION v2.1.2 SIGNAL ENGINE (WITH EXIT-CAUSE TRACKING)
 # =============================================================================
 
 def select_equity_sleeves(
@@ -819,6 +902,7 @@ def select_equity_sleeves(
     sim: PortfolioSimulator,
     cfg: StrategyConfig,
     exec_date: date,
+    diag: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     if k_slots <= 0 or not eligible:
         return []
@@ -827,7 +911,10 @@ def select_equity_sleeves(
     score_map = {t: sc for t, sc, _ in eligible}
     px_map = {t: px for t, _, px in eligible}
 
-    # Generic K-slot Hysteresis (lowest-scoring incoming vs highest-scoring outgoing)
+    hyst_kept: List[str] = []
+    ltcg_kept: List[str] = []
+
+    # Generic K-slot Hysteresis
     while True:
         incoming = sorted(
             [t for t in selected if sim.tax.held_qty(t) == 0],
@@ -844,10 +931,11 @@ def select_equity_sleeves(
         if (score_map[inc_t] - score_map[out_t]) < cfg.hysteresis_gap:
             selected.remove(inc_t)
             selected.append(out_t)
+            hyst_kept.append(SHORT_NAMES[out_t])
         else:
             break
 
-    # Value-Weighted LTCG Hold Buffer (>=25% of held shares in 320d+ profitable non-LTCG lots)
+    # Value-Weighted LTCG Hold Buffer
     incoming = sorted(
         [t for t in selected if sim.tax.held_qty(t) == 0],
         key=lambda t: score_map[t],
@@ -877,6 +965,11 @@ def select_equity_sleeves(
                 drop_t = incoming.pop(0)
                 selected.remove(drop_t)
                 selected.append(out_t)
+                ltcg_kept.append(SHORT_NAMES[out_t])
+
+    if diag is not None:
+        diag["hyst_kept"] = hyst_kept
+        diag["ltcg_kept"] = ltcg_kept
 
     return selected
 
@@ -888,12 +981,8 @@ def compute_v212_signals(
     sim: PortfolioSimulator,
     cfg: StrategyConfig,
     active_equity_etfs: List[str],
+    diag_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, float]]:
-    """
-    Causal month-end signal evaluation strictly up to sig_idx.
-    Returns None (hold current portfolio) if NIFTYBEES or LIQUIDCASE has a
-    missing bar on sig_idx—preventing data-glitch liquidations.
-    """
     hist = close_df.iloc[: sig_idx + 1]
     min_req = max(cfg.long_lb, cfg.sma_window) + 1
     if len(hist) < min_req:
@@ -914,7 +1003,6 @@ def compute_v212_signals(
         if len(pair) < min_req:
             return None
 
-        # Allow at most a 3-trading-day stale bar ONLY for an already-held ETF (glitch guard)
         if pd.isna(hist[ticker].iloc[-1]):
             if sim.tax.held_qty(ticker) == 0:
                 return None
@@ -927,7 +1015,6 @@ def compute_v212_signals(
         px = float(s.iloc[-1])
         sma200 = float(s.iloc[-cfg.sma_window:].mean())
 
-        # Aligned calendar-matched returns for both ETF and cash
         r_6m = (px / float(s.iloc[-1 - cfg.short_lb])) - 1.0
         r_12m = (px / float(s.iloc[-1 - cfg.long_lb])) - 1.0
         r_cash_6m = (float(c.iloc[-1]) / float(c.iloc[-1 - cfg.short_lb])) - 1.0
@@ -945,7 +1032,7 @@ def compute_v212_signals(
         score = 0.5 * sr_6m + 0.5 * sr_12m
         return score, e_6m, px, sma200
 
-    # 1) Macro Regime State Machine (Day-1 seeded, ±2% deadband)
+    # 1) Macro Regime State Machine
     nifty_stats = score_etf("NIFTYBEES")
     if nifty_stats is None:
         return None
@@ -958,16 +1045,32 @@ def compute_v212_signals(
     elif nifty_px < (1.0 - cfg.macro_deadband) * nifty_sma:
         sim.macro_state = "BEAR"
 
-    # 2) Individual Absolute Gate
+    # 2) Individual Absolute Gate & Disqualification Cause Tracking
     eligible: List[Tuple[str, float, float]] = []
+    fail_reason: Dict[str, str] = {}
+    score_summary: List[str] = []
+
     for t in active_equity_etfs:
         res = score_etf(t)
         if res is None:
+            score_summary.append(f"{SHORT_NAMES[t]}:NA")
+            fail_reason[t] = "NoData"
             continue
         score, e_6m, px, sma200 = res
         sma_mult = (1.0 - cfg.held_sma_buffer) if sim.tax.held_qty(t) > 0 else 1.0
-        if score > 0.0 and e_6m > 0.0 and px > sma_mult * sma200:
+        sma_ok = px > sma_mult * sma200
+        ok = (score > 0.0) and (e_6m > 0.0) and sma_ok
+        mark = "*" if ok else ""
+        score_summary.append(f"{SHORT_NAMES[t]}:{score:+.2f}({e_6m*100:+.0f}%){mark}")
+        if ok:
             eligible.append((t, score, px))
+        else:
+            if not sma_ok:
+                fail_reason[t] = "SMA200"
+            elif score <= 0.0:
+                fail_reason[t] = "Score<=0"
+            else:
+                fail_reason[t] = "E6m_Cliff"
 
     eligible.sort(key=lambda x: x[1], reverse=True)
     n_elig = len(eligible)
@@ -981,7 +1084,8 @@ def compute_v212_signals(
         k_slots, eq_weight = 0, 0.00
 
     # 4) Equity Selection
-    selected_eq = select_equity_sleeves(eligible, k_slots, sim, cfg, exec_date)
+    sel_diag: Dict[str, Any] = {}
+    selected_eq = select_equity_sleeves(eligible, k_slots, sim, cfg, exec_date, diag=sel_diag)
 
     weights: Dict[str, float] = {}
     if k_slots > 0 and selected_eq:
@@ -989,16 +1093,19 @@ def compute_v212_signals(
         for t in selected_eq:
             weights[t] = per_slot
 
-    # 5) Defensive Allocation (held GOLDBEES gets -2% SMA buffer)
+    # 5) Defensive Allocation
+    gold_stats = score_etf("GOLDBEES")
+    gold_sma_mult = (1.0 - cfg.held_sma_buffer) if sim.tax.held_qty("GOLDBEES") > 0 else 1.0
+    gold_ok = (
+        gold_stats is not None
+        and gold_stats[0] > 0.0
+        and gold_stats[2] > gold_sma_mult * gold_stats[3]
+    )
+    if gold_stats is not None:
+        score_summary.append(f"GLD:{gold_stats[0]:+.2f}{'*' if gold_ok else ''}")
+
     def_weight = 1.0 - sum(weights.values())
     if def_weight > 1e-6:
-        gold_stats = score_etf("GOLDBEES")
-        gold_sma_mult = (1.0 - cfg.held_sma_buffer) if sim.tax.held_qty("GOLDBEES") > 0 else 1.0
-        gold_ok = (
-            gold_stats is not None
-            and gold_stats[0] > 0.0
-            and gold_stats[2] > gold_sma_mult * gold_stats[3]
-        )
         if gold_ok:
             g_w = min(def_weight, cfg.gold_cap)
             weights["GOLDBEES"] = g_w
@@ -1007,6 +1114,38 @@ def compute_v212_signals(
                 weights["LIQUIDCASE"] = rem_w
         else:
             weights["LIQUIDCASE"] = def_weight
+
+    if diag_out is not None:
+        sig_date = close_df.index[sig_idx].date().isoformat()
+        target_str = " ".join(f"{SHORT_NAMES[t]}:{int(round(w*100))}%" for t, w in weights.items())
+        guard_notes = []
+        if sel_diag.get("hyst_kept"):
+            guard_notes.append(f"Hyst({','.join(sel_diag['hyst_kept'])})")
+        if sel_diag.get("ltcg_kept"):
+            guard_notes.append(f"LTCG({','.join(sel_diag['ltcg_kept'])})")
+
+        # Classify why any currently held equity ETF is being exited
+        elig_set = {t for t, _, _ in eligible}
+        exit_causes: List[str] = []
+        for t in active_equity_etfs:
+            if sim.tax.held_qty(t) > 0 and t not in selected_eq:
+                if t in fail_reason:
+                    exit_causes.append(fail_reason[t])
+                elif t in elig_set and sim.macro_state == "BEAR" and k_slots == 1:
+                    exit_causes.append("Macro_BEAR")
+                else:
+                    exit_causes.append("Rank_Swap")
+
+        diag_out.update({
+            "SigDate": sig_date,
+            "ExecDate": exec_date.isoformat(),
+            "Macro": f"{sim.macro_state} ({(nifty_px/nifty_sma - 1.0)*100:+.1f}%)",
+            "Elig": n_elig,
+            "Scores": " ".join(score_summary),
+            "Target": target_str,
+            "Guards": ",".join(guard_notes) if guard_notes else "-",
+            "ExitCauses": exit_causes,
+        })
 
     return weights
 
@@ -1062,6 +1201,8 @@ def compute_metrics(
         total_slippage=sim.total_slippage,
         total_tax_paid=sim.tax.total_tax_paid - sim.tax.total_tax_refunded,
         trades_count=sim.trades_count,
+        signal_log=sim.signal_log,
+        fill_log=sim.fill_log,
     )
 
 
@@ -1073,8 +1214,9 @@ def run_backtest(
     cfg: StrategyConfig,
     mode: str = "tactical",
     label: str = "Tactical v2.1.2",
+    log_trades: bool = False,
 ) -> BacktestResult:
-    sim = PortfolioSimulator(cfg)
+    sim = PortfolioSimulator(cfg, record_logs=log_trades)
     active_eq = EQUITY_ETFS if cfg.include_mom30 else [t for t in EQUITY_ETFS if t != "MOM30IETF"]
 
     dates = close_df.index
@@ -1086,7 +1228,6 @@ def run_backtest(
     month_series = pd.Series(dates.to_period("M"), index=dates)
     is_month_end = month_series != month_series.shift(-1)
 
-    # Seed last known valid close strictly before start_date (for O(1) valuation fallback only)
     last_valid_close: Dict[str, float] = {}
     pre_idx = sim_indices[0]
     for t in ALL_ETFS:
@@ -1096,6 +1237,7 @@ def run_backtest(
                 last_valid_close[t] = float(pre_s.iloc[-1])
 
     pending_weights: Optional[Dict[str, float]] = None
+    pending_diag: Optional[Dict[str, Any]] = None
     initialized_bh = False
     nav_records: List[Tuple[pd.Timestamp, float]] = []
 
@@ -1106,7 +1248,6 @@ def run_backtest(
         next_next_dt = dates[sim_indices[pos + 2]].date() if pos + 2 < len(sim_indices) else None
         sim.dp_charged_today.clear()
 
-        # Raw un-ffilled opens for execution; fallback to last_valid_close strictly for valuation
         exec_px: Dict[str, float] = {}
         val_open_px: Dict[str, float] = {}
         for t in ALL_ETFS:
@@ -1126,13 +1267,39 @@ def run_backtest(
         # 2) Execute scheduled rebalance or benchmark entry
         if mode == "tactical":
             if pos == 0:
-                init_w = compute_v212_signals(close_df, max(0, idx - 1), dt, sim, cfg, active_eq)
+                init_diag: Optional[Dict[str, Any]] = {} if log_trades else None
+                init_w = compute_v212_signals(
+                    close_df, max(0, idx - 1), dt, sim, cfg, active_eq, diag_out=init_diag
+                )
                 if init_w is None:
                     init_w = {"LIQUIDCASE": 1.0}
-                sim.rebalance_to_weights(init_w, dt, exec_px, val_open_px, apply_drift_band=False)
+                    # Fix #4: Never silently omit Day-1 fallback entry from signal_log
+                    if log_trades and init_diag is not None:
+                        init_diag.update({
+                            "SigDate": dates[max(0, idx - 1)].date().isoformat(),
+                            "ExecDate": dt.isoformat(),
+                            "Macro": "FALLBACK_INIT",
+                            "Elig": 0,
+                            "Scores": "Benchmark/Cash NaN on Day-0 bar",
+                            "Target": "LIQ:100%",
+                            "Guards": "-",
+                            "ExitCauses": [],
+                        })
+                act = sim.rebalance_to_weights(
+                    init_w, dt, exec_px, val_open_px, apply_drift_band=False, reason="INIT"
+                )
+                if log_trades and init_diag:
+                    init_diag["Action"] = act
+                    sim.signal_log.append(init_diag)
             elif pending_weights is not None:
-                sim.rebalance_to_weights(pending_weights, dt, exec_px, val_open_px, apply_drift_band=True)
+                act = sim.rebalance_to_weights(
+                    pending_weights, dt, exec_px, val_open_px, apply_drift_band=True, reason="REBAL"
+                )
+                if log_trades and pending_diag is not None:
+                    pending_diag["Action"] = act
+                    sim.signal_log.append(pending_diag)
                 pending_weights = None
+                pending_diag = None
 
         elif mode == "bh_nifty" and not initialized_bh:
             if not np.isnan(exec_px.get("NIFTYBEES", np.nan)):
@@ -1165,9 +1332,26 @@ def run_backtest(
                 last_valid_close[t] = c_val
         nav_records.append((ts, sim.total_nav(last_valid_close)))
 
-        # 5) Month-end signal evaluation (None => hold current positions on missing benchmark bar)
+        # 5) Month-end signal evaluation
         if mode == "tactical" and bool(is_month_end.iloc[idx]) and next_dt is not None:
-            pending_weights = compute_v212_signals(close_df, idx, next_dt, sim, cfg, active_eq)
+            diag_buf: Optional[Dict[str, Any]] = {} if log_trades else None
+            pending_weights = compute_v212_signals(
+                close_df, idx, next_dt, sim, cfg, active_eq, diag_out=diag_buf
+            )
+            if pending_weights is not None:
+                pending_diag = diag_buf
+            elif log_trades:
+                sim.signal_log.append({
+                    "SigDate": dt.isoformat(),
+                    "ExecDate": next_dt.isoformat(),
+                    "Macro": "MISSING_BAR",
+                    "Elig": 0,
+                    "Scores": "Benchmark/Cash NaN",
+                    "Target": "HOLD",
+                    "Guards": "-",
+                    "ExitCauses": [],
+                    "Action": "HOLD_GLITCH",
+                })
 
     curve = pd.Series(
         [v for _, v in nav_records],
@@ -1178,7 +1362,7 @@ def run_backtest(
 
 
 # =============================================================================
-# 7. DATA LOADERS (POSITIVE-PRICE SANITIZATION, NO FFILL, OPT-IN TRI DRAG)
+# 7. DATA LOADERS (PRE-BACKFILL RAW SPAN SNAPSHOT + NO FFILL)
 # =============================================================================
 
 def _apply_annual_td_drag(df: pd.DataFrame, ticker: str, cutoff_date: str) -> pd.DataFrame:
@@ -1195,6 +1379,37 @@ def _apply_annual_td_drag(df: pd.DataFrame, ticker: str, cutoff_date: str) -> pd
         for col in ("Open", "Close"):
             out.loc[mask, col] = out.loc[mask, col].values * factors
     return out
+
+
+def _snapshot_raw_spans(open_df: pd.DataFrame, close_df: pd.DataFrame) -> Dict[str, RawSpanInfo]:
+    """Fix #3 & #6: Capture authentic per-ETF CSV spans & missing Opens BEFORE LIQUIDCASE backfill."""
+    info: Dict[str, RawSpanInfo] = {}
+    for t in ALL_ETFS:
+        if t not in close_df.columns or close_df[t].dropna().empty:
+            note = "100% synth 6.2% (CSV missing)" if t == "LIQUIDCASE" else "MISSING"
+            info[t] = RawSpanInfo(t, None, None, 0, 0, 0, None, note)
+            continue
+        s_c = close_df[t].dropna()
+        first_ts, last_ts = s_c.index[0], s_c.index[-1]
+        in_span_c = close_df.loc[first_ts:last_ts, t]
+        in_span_o = open_df.loc[first_ts:last_ts, t] if t in open_df.columns else pd.Series(dtype=float)
+        miss_c = int(in_span_c.isna().sum())
+        miss_o = int(in_span_o.isna().sum()) if not in_span_o.empty else len(in_span_c)
+        min_drop = float(s_c.pct_change().min() * 100.0) if len(s_c) > 1 else 0.0
+        note = "-"
+        if t == "LIQUIDCASE" and first_ts > close_df.index[0]:
+            note = f"Pre-{first_ts.date()} synth 6.2%"
+        info[t] = RawSpanInfo(
+            ticker=t,
+            first_bar=first_ts.date().isoformat(),
+            last_bar=last_ts.date().isoformat(),
+            bars=len(s_c),
+            missing_close=miss_c,
+            missing_open=miss_o,
+            worst_1d_drop_pct=min_drop,
+            note=note,
+        )
+    return info
 
 
 def _backfill_liquidcase_prelisting(open_df: pd.DataFrame, close_df: pd.DataFrame) -> None:
@@ -1215,7 +1430,10 @@ def _backfill_liquidcase_prelisting(open_df: pd.DataFrame, close_df: pd.DataFram
         open_df["LIQUIDCASE"] = vals
 
 
-def load_from_csv_dir(data_dir: Path, apply_tri_td: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def load_from_csv_dir(
+    data_dir: Path,
+    apply_tri_td: bool = False,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, RawSpanInfo]]:
     opens, closes = {}, {}
     for t in ALL_ETFS:
         fpath = data_dir / f"{t}.csv"
@@ -1244,11 +1462,14 @@ def load_from_csv_dir(data_dir: Path, apply_tri_td: bool = False) -> Tuple[pd.Da
 
     open_df = pd.DataFrame(opens).sort_index()
     close_df = pd.DataFrame(closes).sort_index()
+    raw_spans = _snapshot_raw_spans(open_df, close_df)
     _backfill_liquidcase_prelisting(open_df, close_df)
-    return open_df, close_df
+    return open_df, close_df, raw_spans
 
 
-def load_from_yfinance(start: str = "2014-01-01") -> Tuple[pd.DataFrame, pd.DataFrame]:
+def load_from_yfinance(
+    start: str = "2014-01-01",
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, RawSpanInfo]]:
     import yfinance as yf
 
     opens, closes = {}, {}
@@ -1265,11 +1486,14 @@ def load_from_yfinance(start: str = "2014-01-01") -> Tuple[pd.DataFrame, pd.Data
 
     open_df = pd.DataFrame(opens).sort_index()
     close_df = pd.DataFrame(closes).sort_index()
+    raw_spans = _snapshot_raw_spans(open_df, close_df)
     _backfill_liquidcase_prelisting(open_df, close_df)
-    return open_df, close_df
+    return open_df, close_df, raw_spans
 
 
-def generate_synthetic_demo(seed: int = 42) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def generate_synthetic_demo(
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, RawSpanInfo]]:
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range("2014-01-01", "2026-12-11")
     n = len(dates)
@@ -1303,11 +1527,13 @@ def generate_synthetic_demo(seed: int = 42) -> Tuple[pd.DataFrame, pd.DataFrame]
     liq_c = 100.0 * ((1.0 + 0.062) ** (np.arange(n) / 252.0))
     closes["LIQUIDCASE"] = liq_c
     opens["LIQUIDCASE"] = liq_c
-    return pd.DataFrame(opens, index=dates), pd.DataFrame(closes, index=dates)
+    open_df, close_df = pd.DataFrame(opens, index=dates), pd.DataFrame(closes, index=dates)
+    raw_spans = _snapshot_raw_spans(open_df, close_df)
+    return open_df, close_df, raw_spans
 
 
 # =============================================================================
-# 8. BUILT-IN UNIT TEST SUITE (--self-test)
+# 8. BUILT-IN UNIT TEST SUITE (--self-test: 8 TESTS)
 # =============================================================================
 
 def run_self_tests() -> None:
@@ -1330,10 +1556,8 @@ def run_self_tests() -> None:
         next_next_dt=date(2026, 4, 1),
         exec_prices={"NIFTYBEES": 200.0, "GOLDBEES": 50.0, "LIQUIDCASE": 100.0},
     )
-    assert sim.pending_t1_tax_cash > 22_000.0, "March 30 T-1 tax pre-funding failed"
-    assert sim.total_nav({"NIFTYBEES": 200.0}) > sim.tradable_nav({"NIFTYBEES": 200.0}), (
-        "pending_t1_tax_cash leaked into tradable_nav"
-    )
+    assert sim.pending_t1_tax_cash > 22_000.0
+    assert sim.total_nav({"NIFTYBEES": 200.0}) > sim.tradable_nav({"NIFTYBEES": 200.0})
     trades_before_mar31 = sim.trades_count
     sim.unlock_settlements_and_fill(date(2026, 3, 31), {"NIFTYBEES": 200.0})
     sim.handle_tax_events(
@@ -1342,7 +1566,7 @@ def run_self_tests() -> None:
         next_next_dt=date(2026, 4, 2),
         exec_prices={"NIFTYBEES": 200.0, "GOLDBEES": 50.0, "LIQUIDCASE": 100.0},
     )
-    assert sim.trades_count == trades_before_mar31, "Unexpected same-day March 31 sell after T-1 pre-funding"
+    assert sim.trades_count == trades_before_mar31
     assert sim.tax.total_tax_paid > 22_500.0 and sim.tax.fy_gains["eq_stcg"] == 0.0
     print("  [PASS] Test 1: March 30 T-1 pre-funding & March 31 convergent tax")
 
@@ -1369,14 +1593,12 @@ def run_self_tests() -> None:
     sim3 = PortfolioSimulator(cfg)
     sim3.tax.add_lot("MID150BEES", date(2024, 3, 20), 1, 100.0, 0.0)
     sim3.tax.add_lot("MID150BEES", date(2025, 2, 1), 999, 118.0, 0.0)
-    sel_dust = select_equity_sleeves(elig, 2, sim3, cfg, exec_date=date(2025, 3, 3))
-    assert "MID150BEES" not in sel_dust, "1-share dust lot locked rotation"
+    assert "MID150BEES" not in select_equity_sleeves(elig, 2, sim3, cfg, exec_date=date(2025, 3, 3))
 
     sim4 = PortfolioSimulator(cfg)
     sim4.tax.add_lot("MID150BEES", date(2024, 3, 20), 300, 100.0, 0.0)
     sim4.tax.add_lot("MID150BEES", date(2025, 2, 1), 700, 118.0, 0.0)
-    sel_defer = select_equity_sleeves(elig, 2, sim4, cfg, exec_date=date(2025, 3, 3))
-    assert "MID150BEES" in sel_defer, "30% qualifying lot failed to defer"
+    assert "MID150BEES" in select_equity_sleeves(elig, 2, sim4, cfg, exec_date=date(2025, 3, 3))
     print("  [PASS] Test 3: Leap-day anniversary & 25% anti-dust LTCG buffer")
 
     # Test 4: Tier-1 incoming-vs-outgoing hysteresis
@@ -1384,8 +1606,7 @@ def run_self_tests() -> None:
     sim5.tax.add_lot("JUNIORBEES", date(2025, 1, 1), 10, 700.0, 0.0)
     sim5.tax.add_lot("MID150BEES", date(2025, 1, 1), 10, 200.0, 0.0)
     elig_h = [("MOM30IETF", 1.20, 30.0), ("JUNIORBEES", 1.10, 700.0), ("MID150BEES", 1.05, 200.0)]
-    sel_h = select_equity_sleeves(elig_h, 2, sim5, cfg, exec_date=date(2025, 6, 2))
-    assert set(sel_h) == {"JUNIORBEES", "MID150BEES"}
+    assert set(select_equity_sleeves(elig_h, 2, sim5, cfg, exec_date=date(2025, 6, 2))) == {"JUNIORBEES", "MID150BEES"}
     print("  [PASS] Test 4: Tier-1 incoming-vs-outgoing hysteresis")
 
     # Test 5: 8-year loss expiry & FY 2026-27 New Regime slab + 87A + marginal relief
@@ -1398,11 +1619,9 @@ def run_self_tests() -> None:
     t_eng.fy_gains["gold_stcg"] = 300_000.0
     t_eng.fy_gains["eq_stcg"] = 125_000.0
     assert t_eng.compute_fy_tax(commit=False) == 0.0
-    # Marginal relief check: Rs 12,10,000 normal income -> capped at Rs 10,000 * 1.04 = Rs 10,400
     t_eng_mr = FIFOTaxEngine(cfg=cfg_nr)
     t_eng_mr.fy_gains["liq_stcg"] = 1_210_000.0
     assert abs(t_eng_mr.compute_fy_tax(commit=False) - 10_400.0) < 1e-2
-    # Standard progressive check: Rs 15,00,000 normal income -> Rs 1,05,000 * 1.04 = Rs 1,09,200
     t_eng2 = FIFOTaxEngine(cfg=cfg_nr)
     t_eng2.fy_gains["liq_stcg"] = 1_500_000.0
     assert abs(t_eng2.compute_fy_tax(commit=False) - 109_200.0) < 1e-2
@@ -1420,24 +1639,150 @@ def run_self_tests() -> None:
         val_prices={"NIFTYBEES": 100.0, "JUNIORBEES": 100.0},
         apply_drift_band=True,
     )
-    assert sim6.tax.held_qty("NIFTYBEES") == 1000, "Missing Open on JUNIORBEES triggered bogus sell on NIFTYBEES!"
+    assert sim6.tax.held_qty("NIFTYBEES") == 1000
     print("  [PASS] Test 6: NaN Open price valuation isolation")
 
     # Test 7: Missing month-end NIFTYBEES bar returns None (holds portfolio)
-    _, synth_c = generate_synthetic_demo(seed=7)
+    _, synth_c, _ = generate_synthetic_demo(seed=7)
     synth_c_glitch = synth_c.copy()
     synth_c_glitch.loc[synth_c_glitch.index[300], "NIFTYBEES"] = np.nan
     sig_glitch = compute_v212_signals(
         synth_c_glitch, 300, synth_c_glitch.index[301].date(), PortfolioSimulator(cfg), cfg, EQUITY_ETFS
     )
-    assert sig_glitch is None, "Missing NIFTYBEES month-end bar triggered liquidation instead of holding"
+    assert sig_glitch is None
     print("  [PASS] Test 7: Missing month-end benchmark holds portfolio")
-    print("All 7 unit tests PASSED.\n")
+
+    # Test 8: Fix #1 — Partial swap protects kept sleeve within ±5% from micro-trimming
+    sim8 = PortfolioSimulator(cfg)
+    sim8.free_cash = 0.0
+    # NIFTYBEES = 52% (260k), JUNIORBEES = 48% (240k); swap JUNIORBEES -> MID150BEES
+    sim8.tax.add_lot("NIFTYBEES", date(2025, 1, 1), 2600, 100.0, 0.0)
+    sim8.tax.add_lot("JUNIORBEES", date(2025, 1, 1), 2400, 100.0, 0.0)
+    px8 = {"NIFTYBEES": 100.0, "JUNIORBEES": 100.0, "MID150BEES": 100.0}
+    sim8.rebalance_to_weights(
+        {"NIFTYBEES": 0.50, "MID150BEES": 0.50},
+        dt=date(2025, 3, 3),
+        exec_prices=px8,
+        val_prices=px8,
+        apply_drift_band=True,
+    )
+    assert sim8.tax.held_qty("NIFTYBEES") == 2600, "Kept NIFTYBEES (52% <= 55%) was micro-trimmed!"
+    assert sim8.tax.held_qty("JUNIORBEES") == 0, "Outgoing JUNIORBEES was not fully exited!"
+    assert sim8.tax.held_qty("MID150BEES") > 1800, "Incoming MID150BEES failed to deploy!"
+    print("  [PASS] Test 8: Partial swap ±5% kept-sleeve micro-trim guard")
+    print("All 8 unit tests PASSED.\n")
 
 
 # =============================================================================
-# 9. REPORTING, PASS/FAIL GATES & MULTI-WINDOW PLATEAU SWEEP
+# 9. DIAGNOSTICS, ROLLUPS, REPORTING & PLATEAU SWEEP
 # =============================================================================
+
+def format_data_span_markdown(close_df: pd.DataFrame, raw_spans: Dict[str, RawSpanInfo]) -> str:
+    """Fix #3 & #6: Authentic pre-backfill CSV spans, Missing Close/Open counts & 253-bar ready dates."""
+    lines = [
+        "### Data-Span & Warmup Diagnostics (Pre-Backfill Raw CSVs)",
+        "",
+        "| Ticker | Raw First | Raw Last | Bars | Miss Close | Miss Open | 253-Bar Ready | Worst 1d Drop | Note |",
+        "| :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: | :--- |",
+    ]
+    for t in ALL_ETFS:
+        sp = raw_spans.get(t)
+        if sp is None or sp.bars == 0:
+            note = sp.note if sp else "MISSING"
+            lines.append(f"| `{t}` | MISSING | MISSING | 0 | - | - | N/A | - | {note} |")
+            continue
+        pair_idx = close_df[[t, "LIQUIDCASE"]].dropna().index if t in close_df.columns else pd.DatetimeIndex([])
+        ready_str = pair_idx[253].date().isoformat() if len(pair_idx) > 253 else "N/A (<254)"
+        drop_str = f"{sp.worst_1d_drop_pct:.1f}%" if sp.worst_1d_drop_pct is not None else "-"
+        lines.append(
+            f"| `{t}` | `{sp.first_bar}` | `{sp.last_bar}` | {sp.bars} | "
+            f"{sp.missing_close} | {sp.missing_open} | `{ready_str}` | {drop_str} | {sp.note} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def format_trade_log_markdown(
+    period_name: str,
+    res: BacktestResult,
+    max_fill_rows_md: int = 120,
+) -> str:
+    # Fix #5: Compact Turnover-by-Event & Signal/Exit-Cause Rollup
+    lines = [
+        f"#### Turnover & Signal Diagnostics Rollup — {period_name} ({res.name})",
+        "",
+        "| Fill Event | Count | Traded Value (₹) | Charges (₹) | Slippage (₹) | Realized P&L (₹) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    by_event: Dict[str, Dict[str, float]] = {}
+    for f in res.fill_log:
+        ev = f["Event"]
+        rec = by_event.setdefault(ev, {"n": 0, "val": 0.0, "ch": 0.0, "sl": 0.0, "pnl": 0.0})
+        rec["n"] += 1
+        rec["val"] += float(f["Value"])
+        rec["ch"] += float(f["Charges"])
+        rec["sl"] += float(f["Slippage"])
+        rec["pnl"] += float(f["RealizedPnL"])
+    for ev in ("INIT", "REBAL", "T+2_FILL", "TAX_SELL"):
+        if ev in by_event:
+            r = by_event[ev]
+            lines.append(
+                f"| `{ev}` | {int(r['n'])} | {r['val']:,.0f} | {r['ch']:,.1f} | {r['sl']:,.1f} | {r['pnl']:+,.0f} |"
+            )
+
+    # Signal action & exit-cause summary
+    n_months = len(res.signal_log)
+    n_hold = sum(1 for row in res.signal_log if str(row.get("Action", "")).startswith("HOLD"))
+    n_rebal = sum(1 for row in res.signal_log if row.get("Action") == "REBAL")
+    n_hyst = sum(1 for row in res.signal_log if "Hyst(" in str(row.get("Guards", "")))
+    n_ltcg = sum(1 for row in res.signal_log if "LTCG(" in str(row.get("Guards", "")))
+    cause_ctr: Counter = Counter()
+    for row in res.signal_log:
+        for c in row.get("ExitCauses", []):
+            cause_ctr[c] += 1
+    cause_str = ", ".join(f"{k}: {v}" for k, v in cause_ctr.most_common()) if cause_ctr else "None"
+
+    lines.extend([
+        "",
+        f"- **Monthly Reviews:** {n_months} | **Drift-Band HOLDs:** {n_hold} | **Executed REBALs:** {n_rebal} | "
+        f"**Hysteresis Saves:** {n_hyst} | **LTCG Buffer Saves:** {n_ltcg}",
+        f"- **Equity Exit Causes:** `{cause_str}`",
+        "",
+        f"#### Monthly Signal Audit — {period_name}",
+        "",
+        "`*` = passed Individual Absolute Gate (`Score > 0`, `E_6m > 0`, `Close > SMA200`). Parentheses show `E_6m`.",
+        "",
+        "| Sig Date | Exec Date | Macro (NIF vs 200DMA) | Scores (`Score(E6m)`) | Target | Guards | Exit Cause | Action |",
+        "| :---: | :---: | :---: | :--- | :--- | :---: | :---: | :---: |",
+    ])
+    for row in res.signal_log:
+        causes = ",".join(row.get("ExitCauses", [])) or "-"
+        lines.append(
+            f"| `{row['SigDate']}` | `{row['ExecDate']}` | {row['Macro']} | "
+            f"`{row['Scores']}` | `{row['Target']}` | {row['Guards']} | `{causes}` | `{row['Action']}` |"
+        )
+
+    lines.extend([
+        "",
+        f"#### Executed Fills Ledger — {period_name} ({len(res.fill_log)} total fills)",
+        "",
+        "| Date | Event | Side | Ticker | Qty | Exec Px | Value (₹) | Charges (₹) | Slip (₹) | Realized P&L (₹) |",
+        "| :---: | :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for f in res.fill_log[:max_fill_rows_md]:
+        pnl_str = f"{f['RealizedPnL']:+,.0f}" if f["Side"] == "SELL" else "-"
+        lines.append(
+            f"| `{f['Date']}` | `{f['Event']}` | {f['Side']} | `{f['Ticker']}` | {f['Qty']} | "
+            f"{f['ExecPx']:.2f} | {f['Value']:,.0f} | {f['Charges']:.1f} | {f['Slippage']:.1f} | {pnl_str} |"
+        )
+    if len(res.fill_log) > max_fill_rows_md:
+        lines.append(
+            f"\n> Showing first {max_fill_rows_md} of {len(res.fill_log)} fills in Markdown. "
+            "Full CSV saved in workflow artifact."
+        )
+    lines.append("")
+    return "\n".join(lines)
+
 
 def describe_equity_coverage(
     close_df: pd.DataFrame,
@@ -1551,7 +1896,7 @@ def run_plateau_sweep(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Tactical ETF Rotation v2.1.2 NSE Validator")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in 7-test unit suite")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in 8-test unit suite")
     src = parser.add_mutually_exclusive_group(required=False)
     src.add_argument("--data-dir", type=Path, help="Folder with <TICKER>.csv files")
     src.add_argument("--fetch-yf", action="store_true", help="Download live NSE ETFs via yfinance")
@@ -1561,6 +1906,8 @@ def main() -> None:
     parser.add_argument("--epi-100", action="store_true", help="Assume 100% upfront EPI (skip 80/20 split)")
     parser.add_argument("--apply-tri-td", action="store_true", help="Opt-in: apply TRI proxy TD drag to pre-listing CSVs")
     parser.add_argument("--plateau", action="store_true", help="Run Gate 4 plateau sweep across ALL periods")
+    parser.add_argument("--trade-log", action="store_true", help="Print monthly signal & executed fill diagnostics")
+    parser.add_argument("--trade-log-dir", type=Path, help="Optional folder to save full signal/fill CSV logs")
     parser.add_argument("--summary-md", type=Path, help="Optional Markdown output path (e.g. GITHUB_STEP_SUMMARY)")
     args = parser.parse_args()
 
@@ -1573,20 +1920,23 @@ def main() -> None:
         parser.error("Provide --self-test or one of --data-dir, --fetch-yf, --demo-synthetic.")
 
     if args.data_dir:
-        open_df, close_df = load_from_csv_dir(args.data_dir, apply_tri_td=args.apply_tri_td)
+        open_df, close_df, raw_spans = load_from_csv_dir(args.data_dir, apply_tri_td=args.apply_tri_td)
     elif args.fetch_yf:
-        open_df, close_df = load_from_yfinance()
+        open_df, close_df, raw_spans = load_from_yfinance()
     else:
-        open_df, close_df = generate_synthetic_demo()
+        open_df, close_df, raw_spans = generate_synthetic_demo()
 
-    # Compute earliest date where both core ETFs have 253 aligned warmup bars with LIQUIDCASE
+    span_md = format_data_span_markdown(close_df, raw_spans)
+
     core_ready_dates = []
     for core_t in ("NIFTYBEES", "GOLDBEES"):
         if core_t not in close_df.columns or "LIQUIDCASE" not in close_df.columns:
+            print(span_md)
             print(f"ERROR: Missing required column {core_t} or LIQUIDCASE.", file=sys.stderr)
             sys.exit(1)
         pair_idx = close_df[[core_t, "LIQUIDCASE"]].dropna().index
         if len(pair_idx) <= 253:
+            print(span_md)
             print(f"ERROR: {core_t} has only {len(pair_idx)} aligned bars; need > 253.", file=sys.stderr)
             sys.exit(1)
         core_ready_dates.append(pair_idx[253])
@@ -1597,11 +1947,14 @@ def main() -> None:
         f"- **Data Span:** `{close_df.index[0].date()}` → `{close_df.index[-1].date()}` ({len(close_df)} trading days)\n"
         f"- **Core Warmup Ready (NIFTYBEES + GOLDBEES):** `{core_ready_ts.date()}`\n"
         f"- **Capital:** ₹{args.capital:,.0f} | **Execution:** "
-        f"{'100% EPI single-day fill' if args.epi_100 else '80% T+1 / 20% T+2 SEBI split'}\n"
+        f"{'100% EPI single-day fill' if args.epi_100 else '80% T+1 / 20% T+2 SEBI split'} | "
+        f"**Kept-Sleeve Guard:** `±5%`\n"
         f"- **Tax Regimes:** `30% Slab` vs `FY 2026-27 New Regime (₹0 other income, progressive slab + ₹4L basic exemption + 87A marginal relief)`\n"
     )
-    md_sections = [header]
+    # Fix #7: Consistent stdout & Job Summary ordering
+    md_sections = [header, span_md]
     print(header)
+    print(span_md)
 
     ran_windows = []
     for p_name, p_start, p_end, use_mom30 in VALIDATION_PERIODS:
@@ -1644,8 +1997,12 @@ def main() -> None:
             include_mom30=use_mom30,
         )
 
+        tac_30 = run_backtest(
+            open_df, close_df, eff_start, eff_end, base_30, "tactical",
+            "Tactical v2.1.2 (30% Slab)", log_trades=args.trade_log
+        )
         results: List[BacktestResult] = [
-            run_backtest(open_df, close_df, eff_start, eff_end, base_30, "tactical", "Tactical v2.1.2 (30% Slab)"),
+            tac_30,
             run_backtest(open_df, close_df, eff_start, eff_end, base_nr, "tactical", "Tactical v2.1.2 (NewRegime 0)"),
             run_backtest(open_df, close_df, eff_start, eff_end, base_30, "bh_nifty", "NIFTYBEES Buy & Hold"),
             run_backtest(open_df, close_df, eff_start, eff_end, base_30, "static_60_20_20", "Static 60/20/20 (30% Slab)"),
@@ -1669,6 +2026,16 @@ def main() -> None:
         )
         print(block)
         md_sections.append(block)
+
+        if args.trade_log:
+            log_md = format_trade_log_markdown(p_name, tac_30)
+            print(log_md)
+            md_sections.append(log_md)
+            if args.trade_log_dir:
+                args.trade_log_dir.mkdir(parents=True, exist_ok=True)
+                pd.DataFrame(tac_30.signal_log).to_csv(args.trade_log_dir / f"{p_name}_signals.csv", index=False)
+                pd.DataFrame(tac_30.fill_log).to_csv(args.trade_log_dir / f"{p_name}_fills.csv", index=False)
+
         ran_windows.append((p_name, eff_start, eff_end, base_30))
 
     if args.plateau and ran_windows:
