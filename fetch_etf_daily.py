@@ -6,11 +6,12 @@ Supports:
   --source yfinance : Yahoo Finance NSE adjusted OHLC (<TICKER>.NS) with retry backoff
   --source smartapi : Angel One SmartAPI (dynamic ScripMaster token lookup)
 
-Features:
-  - Uses IST current date (avoids UTC lag on GitHub Actions)
-  - Filters Open > 0 and Close > 0 (drops zero-price feed glitches)
-  - Honors --strict-splits and --trim-pre-split identically on BOTH sources
-  - Matches <TICKER>-EQ or bare <TICKER> in ScripMaster and skips pre-listing chunks
+Fix #2 & #7:
+  - Pass 1 detects 1-day rebound glitches (downward >40% or upward >80% that immediately
+    revert on the next bar) and drops ONLY that single bad bar—preserving full history.
+  - Pass 2 detects persistent unadjusted corporate splits (>40% drop that stays down)
+    and trims pre-split bars if --trim-pre-split is enabled.
+  - Writes <out-dir>/fetch_summary.md for direct publishing into GITHUB_STEP_SUMMARY.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 import pandas as pd
 import requests
@@ -45,15 +46,45 @@ def sanitize_and_check_splits(
     df: pd.DataFrame,
     strict_splits: bool,
     trim_pre_split: bool,
-) -> pd.DataFrame:
-    """Drop non-positive prices and detect/handle unadjusted corporate splits (>40% drop)."""
+) -> Tuple[pd.DataFrame, List[str]]:
+    """
+    Drop non-positive prices, isolate 1-day rebound glitches, and detect/handle
+    persistent unadjusted corporate splits. Returns (clean_df, audit_notes).
+    """
+    notes: List[str] = []
     if df.empty:
-        return df
+        return df, ["Empty feed"]
+
     df = df[(df["Open"] > 0.0) & (df["Close"] > 0.0)].dropna(subset=["Open", "Close"])
     df = df[~df.index.duplicated(keep="last")].sort_index()
-    if len(df) < 2:
-        return df
+    if len(df) < 3:
+        return df, notes
 
+    # Pass 1: Detect and drop isolated 1-day corrupted price prints (downward or upward spikes)
+    closes = df["Close"].to_numpy(dtype=float)
+    glitch_positions: List[int] = []
+    for i in range(1, len(closes) - 1):
+        prev_c, cur_c, next_c = closes[i - 1], closes[i], closes[i + 1]
+        r_in = (cur_c / prev_c) - 1.0
+        r_out = (next_c / cur_c) - 1.0
+        r_span = abs((next_c / prev_c) - 1.0)
+        is_down_glitch = (r_in < -0.40) and (r_out > 0.40) and (r_span < 0.25)
+        is_up_glitch = (r_in > 0.80) and (r_out < -0.40) and (r_span < 0.25)
+        if is_down_glitch or is_up_glitch:
+            glitch_positions.append(i)
+
+    if glitch_positions:
+        bad_dates = df.index[glitch_positions]
+        dates_str = ", ".join(d.date().isoformat() for d in bad_dates)
+        msg = f"[GLITCH DROP] {ticker}: dropped {len(bad_dates)} 1-day spike bar(s) [{dates_str}]"
+        print(f"  {msg}")
+        notes.append(f"Dropped {len(bad_dates)} glitch bar(s): {dates_str}")
+        df = df.drop(index=bad_dates)
+
+    if len(df) < 2:
+        return df, notes
+
+    # Pass 2: Persistent unadjusted split detection (>40% drop that does NOT rebound next bar)
     pct_drops = df["Close"].pct_change()
     shocks = pct_drops[pct_drops < -0.40]
     if not shocks.empty:
@@ -61,19 +92,35 @@ def sanitize_and_check_splits(
         if trim_pre_split:
             cutoff = shocks.index[-1]
             print(
-                f"  [SPLIT TRIM] {ticker} had unadjusted drop(s) [{dates_str}]. "
-                f"Trimming to clean post-split bars strictly after {cutoff.date()}."
+                f"  [SPLIT TRIM] {ticker} persistent unadjusted drop(s) [{dates_str}]. "
+                f"Trimming to clean post-split bars after {cutoff.date()}."
             )
+            notes.append(f"Split-trimmed <= {cutoff.date()} ({dates_str})")
             df = df.loc[df.index > cutoff]
         else:
             print(
-                f"[SPLIT ALERT] {ticker} has >40% single-day close drops: {dates_str}. "
+                f"[SPLIT ALERT] {ticker} has persistent >40% close drops: {dates_str}. "
                 "Pass --trim-pre-split or use split-adjusted data.",
                 file=sys.stderr,
             )
+            notes.append(f"SPLIT ALERT: {dates_str}")
             if strict_splits:
                 sys.exit(2)
-    return df
+
+    return df, notes
+
+
+def write_fetch_summary(out_dir: Path, source: str, rows: List[Tuple[str, str, str, int, str]]) -> None:
+    lines = [
+        f"### Step 2 — Data Fetch & Glitch/Split Audit (`{source}`)",
+        "",
+        "| Ticker | Saved First | Saved Last | Bars | Glitch / Split Actions |",
+        "| :--- | :---: | :---: | ---: | :--- |",
+    ]
+    for t, first_s, last_s, n_bars, note_s in rows:
+        lines.append(f"| `{t}` | `{first_s}` | `{last_s}` | {n_bars} | {note_s} |")
+    lines.append("")
+    (out_dir / "fetch_summary.md").write_text("\n".join(lines), encoding="utf-8")
 
 
 def fetch_via_yfinance(
@@ -86,8 +133,8 @@ def fetch_via_yfinance(
     import yfinance as yf
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # yfinance end date is exclusive; add +1 day so today's IST bar is included
     end_excl = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
+    summary_rows: List[Tuple[str, str, str, int, str]] = []
 
     for t in ETFS:
         print(f"Downloading {t}.NS via yfinance ({start} -> {end})...")
@@ -103,19 +150,25 @@ def fetch_via_yfinance(
 
         if df.empty:
             print(f"  WARN: No data returned for {t}.NS after 3 attempts")
+            summary_rows.append((t, "NONE", "NONE", 0, "Download failed / empty"))
             continue
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         df.index = pd.to_datetime(df.index).tz_localize(None)
         df = df[["Open", "High", "Low", "Close", "Volume"]]
-        df = sanitize_and_check_splits(t, df, strict_splits=strict_splits, trim_pre_split=trim_pre_split)
+        df, notes = sanitize_and_check_splits(t, df, strict_splits=strict_splits, trim_pre_split=trim_pre_split)
         if df.empty:
             print(f"  WARN: No valid bars left for {t} after sanitization")
+            summary_rows.append((t, "NONE", "NONE", 0, "; ".join(notes) or "Empty after sanitize"))
             continue
 
         out_path = out_dir / f"{t}.csv"
         df.to_csv(out_path, index_label="Date")
-        print(f"  Saved {len(df)} bars ({df.index[0].date()} -> {df.index[-1].date()}) to {out_path}")
+        first_s, last_s = df.index[0].date().isoformat(), df.index[-1].date().isoformat()
+        print(f"  Saved {len(df)} bars ({first_s} -> {last_s}) to {out_path}")
+        summary_rows.append((t, first_s, last_s, len(df), "; ".join(notes) if notes else "Clean"))
+
+    write_fetch_summary(out_dir, "yfinance", summary_rows)
 
 
 def _env_first(*keys: str) -> str:
@@ -136,7 +189,6 @@ def resolve_smartapi_tokens() -> Dict[str, str]:
     bare_targets = {t: t for t in ETFS}
     tokens: Dict[str, str] = {}
 
-    # Prefer <TICKER>-EQ; fallback to bare <TICKER> on NSE
     for row in master:
         if row.get("exch_seg") != "NSE":
             continue
@@ -177,6 +229,7 @@ def fetch_via_smartapi(
     out_dir.mkdir(parents=True, exist_ok=True)
     req_start_dt = date.fromisoformat(start)
     end_dt = date.fromisoformat(end)
+    summary_rows: List[Tuple[str, str, str, int, str]] = []
 
     for t in ETFS:
         tok = tokens[t]
@@ -215,6 +268,7 @@ def fetch_via_smartapi(
 
         if not rows:
             print(f"  WARN: No SmartAPI candles returned for {t}")
+            summary_rows.append((t, "NONE", "NONE", 0, "No SmartAPI candles returned"))
             continue
 
         df = pd.DataFrame(rows, columns=["Date", "Open", "High", "Low", "Close", "Volume"])
@@ -222,14 +276,19 @@ def fetch_via_smartapi(
         for col in ("Open", "High", "Low", "Close", "Volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df = df.set_index("Date")
-        df = sanitize_and_check_splits(t, df, strict_splits=strict_splits, trim_pre_split=trim_pre_split)
+        df, notes = sanitize_and_check_splits(t, df, strict_splits=strict_splits, trim_pre_split=trim_pre_split)
         if df.empty:
             print(f"  WARN: No valid bars left for {t} after sanitization")
+            summary_rows.append((t, "NONE", "NONE", 0, "; ".join(notes) or "Empty after sanitize"))
             continue
 
         out_path = out_dir / f"{t}.csv"
         df.to_csv(out_path, index_label="Date")
-        print(f"  Saved {len(df)} bars ({df.index[0].date()} -> {df.index[-1].date()}) to {out_path}")
+        first_s, last_s = df.index[0].date().isoformat(), df.index[-1].date().isoformat()
+        print(f"  Saved {len(df)} bars ({first_s} -> {last_s}) to {out_path}")
+        summary_rows.append((t, first_s, last_s, len(df), "; ".join(notes) if notes else "Clean"))
+
+    write_fetch_summary(out_dir, "smartapi", summary_rows)
 
 
 def main() -> None:
