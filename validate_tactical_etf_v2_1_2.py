@@ -2,7 +2,8 @@
 """
 Tactical ETF Rotation v2.1.2 — Production NSE Backtester & FIFO Tax Validator
 =============================================================================
-Includes all v2.1.1 + v2.1.2 audit patches and a 7-test --self-test suite.
+Includes all v2.1.1 + v2.1.2 audit patches, aligned core warmup anchoring,
+FY 2026-27 Section 87A marginal relief, and a 7-test --self-test suite.
 
 Dependencies: pandas, numpy (optional: yfinance for --fetch-yf)
 """
@@ -314,7 +315,7 @@ class FIFOTaxEngine:
           - flat_30: 30% marginal slab on Gold/Liquid STCG, Rs 0 unexhausted basic exemption
           - new_regime_zero_other: Progressive FY 2026-27 New Regime slabs on Gold/Liquid STCG,
             unexhausted Rs 4L basic exemption absorbing special-rate gains, and Section 87A
-            rebate strictly on normal slab tax when total income <= Rs 12L.
+            rebate + marginal relief strictly on normal slab tax around Rs 12L total income.
         """
         g = self.fy_gains
         pos_eq_st = max(0.0, g["eq_stcg"])
@@ -388,9 +389,11 @@ class FIFOTaxEngine:
         else:
             total_income = normal_inc + pos_eq_st + pos_au_lt + pos_eq_lt
             slab_tax = calc_new_regime_fy2627_slab_tax(normal_inc)
-            # Section 87A rebate applies strictly against normal slab tax when total income <= Rs 12L
+            # Section 87A rebate + marginal relief strictly against normal slab tax
             if total_income <= 1_200_000.0:
                 slab_tax = max(0.0, slab_tax - min(60_000.0, slab_tax))
+            else:
+                slab_tax = min(slab_tax, max(0.0, total_income - 1_200_000.0))
 
             # Unexhausted Rs 4L basic exemption absorbs special-rate gains (highest rate first)
             unexhausted_basic = max(0.0, 400_000.0 - normal_inc)
@@ -896,7 +899,6 @@ def compute_v212_signals(
     if len(hist) < min_req:
         return None
 
-    # Bug #2 Fix: Never liquidate portfolio on a missing benchmark/cash month-end bar
     if (
         "NIFTYBEES" not in hist.columns
         or "LIQUIDCASE" not in hist.columns
@@ -1233,7 +1235,6 @@ def load_from_csv_dir(data_dir: Path, apply_tri_td: bool = False) -> Tuple[pd.Da
             "Close": pd.to_numeric(raw[c_col], errors="coerce"),
         })
         df.index = pd.to_datetime(raw[dt_col]).dt.tz_localize(None)
-        # Bug #1 Fix: Filter non-positive Yahoo/broker zero-price glitches
         df = df.sort_index()[~df.index.duplicated(keep="last")]
         df = df[(df["Open"] > 0.0) & (df["Close"] > 0.0)].dropna()
         if apply_tri_td and t in ETF_LISTING_DATES:
@@ -1323,7 +1324,6 @@ def run_self_tests() -> None:
     for cutoff, _ in advance_tax_schedule_for_fy(2026):
         sim.paid_cutoffs.add((2026, cutoff))
         sim.prefunded_cutoffs.add((2026, cutoff))
-    # T-1 (March 30): pre-funds into pending_t1_tax_cash (excluded from tradable_nav)
     sim.handle_tax_events(
         dt=date(2026, 3, 30),
         next_dt=date(2026, 3, 31),
@@ -1334,7 +1334,6 @@ def run_self_tests() -> None:
     assert sim.total_nav({"NIFTYBEES": 200.0}) > sim.tradable_nav({"NIFTYBEES": 200.0}), (
         "pending_t1_tax_cash leaked into tradable_nav"
     )
-    # March 31: unlocks T+1 cash and settles cleanly with zero same-day forced sells
     trades_before_mar31 = sim.trades_count
     sim.unlock_settlements_and_fill(date(2026, 3, 31), {"NIFTYBEES": 200.0})
     sim.handle_tax_events(
@@ -1367,14 +1366,12 @@ def run_self_tests() -> None:
     assert is_long_term_holding(date(2024, 2, 29), date(2025, 3, 1))
     elig = [("MOM30IETF", 2.00, 30.0), ("JUNIORBEES", 1.80, 700.0), ("MID150BEES", 1.00, 120.0)]
 
-    # 1 dust share aged 348d + 999 fresh shares -> 0.1% < 25% -> MUST NOT lock
     sim3 = PortfolioSimulator(cfg)
     sim3.tax.add_lot("MID150BEES", date(2024, 3, 20), 1, 100.0, 0.0)
     sim3.tax.add_lot("MID150BEES", date(2025, 2, 1), 999, 118.0, 0.0)
     sel_dust = select_equity_sleeves(elig, 2, sim3, cfg, exec_date=date(2025, 3, 3))
     assert "MID150BEES" not in sel_dust, "1-share dust lot locked rotation"
 
-    # 300 shares aged 348d (+20% gain) + 700 fresh shares -> 30% >= 25% -> MUST defer
     sim4 = PortfolioSimulator(cfg)
     sim4.tax.add_lot("MID150BEES", date(2024, 3, 20), 300, 100.0, 0.0)
     sim4.tax.add_lot("MID150BEES", date(2025, 2, 1), 700, 118.0, 0.0)
@@ -1391,22 +1388,25 @@ def run_self_tests() -> None:
     assert set(sel_h) == {"JUNIORBEES", "MID150BEES"}
     print("  [PASS] Test 4: Tier-1 incoming-vs-outgoing hysteresis")
 
-    # Test 5: 8-year loss expiry & FY 2026-27 New Tax Regime slab + 87A + basic exemption
+    # Test 5: 8-year loss expiry & FY 2026-27 New Regime slab + 87A + marginal relief
     cfg_nr = StrategyConfig(tax_regime="new_regime_zero_other")
     t_eng = FIFOTaxEngine(cfg=cfg_nr)
     t_eng.cf_stcl.append((2017, 50_000.0))
     t_eng.cf_stcl.append((2018, 25_000.0))
     t_eng.reset_for_new_fy(2026)
     assert len(t_eng.cf_stcl) == 1 and t_eng.cf_stcl[0] == (2018, 25_000.0)
-    # Normal income Rs 3L (tax 0) + Eq STCG Rs 1.25L (25k STCL + 1L unexhausted basic) -> tax 0
     t_eng.fy_gains["gold_stcg"] = 300_000.0
     t_eng.fy_gains["eq_stcg"] = 125_000.0
     assert t_eng.compute_fy_tax(commit=False) == 0.0
-    # Normal income Rs 15L -> exceeds Rs 12L 87A cap -> progressive slab tax Rs 1,05,000 * 1.04 = Rs 1,09,200
+    # Marginal relief check: Rs 12,10,000 normal income -> capped at Rs 10,000 * 1.04 = Rs 10,400
+    t_eng_mr = FIFOTaxEngine(cfg=cfg_nr)
+    t_eng_mr.fy_gains["liq_stcg"] = 1_210_000.0
+    assert abs(t_eng_mr.compute_fy_tax(commit=False) - 10_400.0) < 1e-2
+    # Standard progressive check: Rs 15,00,000 normal income -> Rs 1,05,000 * 1.04 = Rs 1,09,200
     t_eng2 = FIFOTaxEngine(cfg=cfg_nr)
     t_eng2.fy_gains["liq_stcg"] = 1_500_000.0
     assert abs(t_eng2.compute_fy_tax(commit=False) - 109_200.0) < 1e-2
-    print("  [PASS] Test 5: 8-year expiry & FY 2026-27 New Regime progressive slab")
+    print("  [PASS] Test 5: 8-year expiry & FY 2026-27 New Regime slab + marginal relief")
 
     # Test 6: Missing Open price on rebalance day protects NAV & other sleeve
     sim6 = PortfolioSimulator(cfg)
@@ -1448,12 +1448,12 @@ def describe_equity_coverage(
 ) -> str:
     at_start, mid_added = [], []
     for t in active_eq:
-        if t not in close_df.columns:
+        if t not in close_df.columns or "LIQUIDCASE" not in close_df.columns:
             continue
-        valid_idx = close_df[t].dropna().index
-        if len(valid_idx) < min_req:
+        valid_idx = close_df[[t, "LIQUIDCASE"]].dropna().index
+        if len(valid_idx) <= min_req:
             continue
-        ready_ts = valid_idx[min_req - 1]
+        ready_ts = valid_idx[min_req]
         if ready_ts <= eff_start_ts:
             at_start.append(t)
         elif ready_ts <= eff_end_ts:
@@ -1579,16 +1579,26 @@ def main() -> None:
     else:
         open_df, close_df = generate_synthetic_demo()
 
-    if len(close_df) <= 255:
-        print(f"ERROR: Dataset has only {len(close_df)} trading days; need > 255 for 252-day warmup.", file=sys.stderr)
-        sys.exit(1)
+    # Compute earliest date where both core ETFs have 253 aligned warmup bars with LIQUIDCASE
+    core_ready_dates = []
+    for core_t in ("NIFTYBEES", "GOLDBEES"):
+        if core_t not in close_df.columns or "LIQUIDCASE" not in close_df.columns:
+            print(f"ERROR: Missing required column {core_t} or LIQUIDCASE.", file=sys.stderr)
+            sys.exit(1)
+        pair_idx = close_df[[core_t, "LIQUIDCASE"]].dropna().index
+        if len(pair_idx) <= 253:
+            print(f"ERROR: {core_t} has only {len(pair_idx)} aligned bars; need > 253.", file=sys.stderr)
+            sys.exit(1)
+        core_ready_dates.append(pair_idx[253])
+    core_ready_ts = max(core_ready_dates)
 
     header = (
         f"## Tactical ETF Rotation v2.1.2 Validation Report\n\n"
         f"- **Data Span:** `{close_df.index[0].date()}` → `{close_df.index[-1].date()}` ({len(close_df)} trading days)\n"
+        f"- **Core Warmup Ready (NIFTYBEES + GOLDBEES):** `{core_ready_ts.date()}`\n"
         f"- **Capital:** ₹{args.capital:,.0f} | **Execution:** "
         f"{'100% EPI single-day fill' if args.epi_100 else '80% T+1 / 20% T+2 SEBI split'}\n"
-        f"- **Tax Regimes:** `30% Slab` vs `FY 2026-27 New Regime (₹0 other income, progressive slab + ₹4L basic exemption + 87A)`\n"
+        f"- **Tax Regimes:** `30% Slab` vs `FY 2026-27 New Regime (₹0 other income, progressive slab + ₹4L basic exemption + 87A marginal relief)`\n"
     )
     md_sections = [header]
     print(header)
@@ -1599,13 +1609,13 @@ def main() -> None:
         if close_df.index[-1] < pd.Timestamp(p_start) or close_df.index[0] > end_bound:
             continue
 
-        eff_start_ts = max(pd.Timestamp(p_start), close_df.index[255])
+        eff_start_ts = max(pd.Timestamp(p_start), core_ready_ts)
         period_notes: List[str] = []
 
         if use_mom30 and "MOM30IETF" in close_df.columns:
-            mom_valid = close_df["MOM30IETF"].dropna().index
-            if len(mom_valid) > 253:
-                mom_ready_ts = mom_valid[253]
+            mom_pair = close_df[["MOM30IETF", "LIQUIDCASE"]].dropna().index
+            if len(mom_pair) > 253:
+                mom_ready_ts = mom_pair[253]
                 if mom_ready_ts > eff_start_ts:
                     period_notes.append(
                         f"- **Warmup Alignment:** Start shifted to `{mom_ready_ts.date()}` so "
@@ -1614,7 +1624,6 @@ def main() -> None:
                     eff_start_ts = mom_ready_ts
 
         eff_end_ts = min(end_bound, close_df.index[-1])
-        # Bug #4 Fix: Skip window BEFORE printing any notes
         if (eff_end_ts - eff_start_ts).days < 180:
             continue
 
