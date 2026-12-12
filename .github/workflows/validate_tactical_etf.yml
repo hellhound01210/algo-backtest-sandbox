@@ -22,6 +22,10 @@ on:
       run_plateau:
         description: "Run Gate 4 SMA/Lookback plateau stability sweep"
         type: boolean
+        default: false
+      trade_log:
+        description: "Include monthly signal audit, rollup & fill ledger"
+        type: boolean
         default: true
 
 jobs:
@@ -66,6 +70,9 @@ jobs:
             --source "$INPUT_SOURCE" \
             --out-dir ./etf_data \
             --trim-pre-split
+          if [ -f ./etf_data/fetch_summary.md ]; then
+            cat ./etf_data/fetch_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Step 3 — Run 3-Period Validation & Publish Job Summary
         env:
@@ -73,6 +80,7 @@ jobs:
           INPUT_CAPITAL: ${{ inputs.capital }}
           INPUT_EPI_100: ${{ inputs.epi_100 }}
           INPUT_RUN_PLATEAU: ${{ inputs.run_plateau }}
+          INPUT_TRADE_LOG: ${{ inputs.trade_log }}
         run: |
           CLEAN_CAPITAL="$(printf '%s' "$INPUT_CAPITAL" | tr -d ', ')"
           ARGS=(--capital "$CLEAN_CAPITAL" --summary-md "$GITHUB_STEP_SUMMARY")
@@ -91,15 +99,19 @@ jobs:
             ARGS+=(--plateau)
           fi
 
+          if [ "$INPUT_TRADE_LOG" = "true" ]; then
+            ARGS+=(--trade-log --trade-log-dir ./reports/trade_logs)
+          fi
+
           mkdir -p ./reports
           python validate_tactical_etf_v2_1_2.py "${ARGS[@]}" | tee ./reports/v2_1_2_report.md
 
-      - name: Upload report & ETF CSV cache
+      - name: Upload report, trade logs & ETF CSV cache
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: tactical-etf-v2-1-2-${{ inputs.source }}
           path: |
-            ./reports/v2_1_2_report.md
+            ./reports/
             ./etf_data/
           retention-days: 14
