@@ -3,10 +3,10 @@
 Daily OHLC Fetcher for Tactical ETF Rotation v2.1.2
 ===================================================
 Supports:
-  --source yfinance : Yahoo Finance NSE adjusted OHLC (<TICKER>.NS)
+  --source yfinance : Yahoo Finance NSE adjusted OHLC (<TICKER>.NS) with retry backoff
   --source smartapi : Angel One SmartAPI (dynamic ScripMaster token lookup)
 
-Patches:
+Features:
   - Uses IST current date (avoids UTC lag on GitHub Actions)
   - Filters Open > 0 and Close > 0 (drops zero-price feed glitches)
   - Honors --strict-splits and --trim-pre-split identically on BOTH sources
@@ -91,9 +91,18 @@ def fetch_via_yfinance(
 
     for t in ETFS:
         print(f"Downloading {t}.NS via yfinance ({start} -> {end})...")
-        df = yf.download(f"{t}.NS", start=start, end=end_excl, auto_adjust=True, progress=False)
+        df = pd.DataFrame()
+        for attempt in range(3):
+            try:
+                df = yf.download(f"{t}.NS", start=start, end=end_excl, auto_adjust=True, progress=False)
+                if not df.empty:
+                    break
+            except Exception as exc:
+                print(f"  Retry {attempt+1} for {t}.NS: {exc}")
+            time.sleep(2.0 * (attempt + 1))
+
         if df.empty:
-            print(f"  WARN: No data returned for {t}.NS")
+            print(f"  WARN: No data returned for {t}.NS after 3 attempts")
             continue
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
@@ -171,7 +180,6 @@ def fetch_via_smartapi(
 
     for t in ETFS:
         tok = tokens[t]
-        # Skip pre-listing chunks to avoid wasted retries and rate-limit burn
         eff_start = max(req_start_dt, LISTING_DATES[t] - timedelta(days=5))
         print(f"Fetching {t} (token={tok}) from SmartAPI ({eff_start} -> {end_dt})...")
         rows: List[list] = []
