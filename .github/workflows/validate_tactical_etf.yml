@@ -1,15 +1,22 @@
-name: Validate Tactical ETF Rotation v2.1.2
+name: Validate Tactical ETF Rotation
 
 on:
   workflow_dispatch:
     inputs:
-      source:
-        description: "Data source (yfinance needs zero secrets; smartapi uses Angel One secrets)"
+      version:
+        description: "Strategy version to validate"
         type: choice
-        default: yfinance
+        default: v2.2
         options:
-          - yfinance
+          - v2.2
+          - v2.1.2
+      source:
+        description: "Data source (smartapi gives clean 2014-2026 NSE data)"
+        type: choice
+        default: smartapi
+        options:
           - smartapi
+          - yfinance
           - synthetic
       capital:
         description: "Initial capital in INR (numbers only or with commas)"
@@ -22,9 +29,9 @@ on:
       run_plateau:
         description: "Run Gate 4 SMA/Lookback plateau stability sweep"
         type: boolean
-        default: false
+        default: true
       trade_log:
-        description: "Include monthly signal audit, rollup & fill ledger"
+        description: "Include signal audit, turnover rollup & fill ledger"
         type: boolean
         default: true
 
@@ -53,9 +60,15 @@ jobs:
             pip install smartapi-python pyotp logzero pycryptodome websocket-client
           fi
 
-      - name: Step 1 — Run v2.1.2 unit tests (Fail-Fast Gate)
+      - name: Step 1 — Run unit tests (Fail-Fast Gate)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          python validate_tactical_etf_v2_1_2.py --self-test
+          SCRIPT="validate_tactical_etf_v2_2.py"
+          if [ "$INPUT_VERSION" = "v2.1.2" ]; then
+            SCRIPT="validate_tactical_etf_v2_1_2.py"
+          fi
+          python "$SCRIPT" --self-test
 
       - name: Step 2 — Fetch clean daily NSE ETF CSVs
         if: inputs.source != 'synthetic'
@@ -76,12 +89,18 @@ jobs:
 
       - name: Step 3 — Run 3-Period Validation & Publish Job Summary
         env:
+          INPUT_VERSION: ${{ inputs.version }}
           INPUT_SOURCE: ${{ inputs.source }}
           INPUT_CAPITAL: ${{ inputs.capital }}
           INPUT_EPI_100: ${{ inputs.epi_100 }}
           INPUT_RUN_PLATEAU: ${{ inputs.run_plateau }}
           INPUT_TRADE_LOG: ${{ inputs.trade_log }}
         run: |
+          SCRIPT="validate_tactical_etf_v2_2.py"
+          if [ "$INPUT_VERSION" = "v2.1.2" ]; then
+            SCRIPT="validate_tactical_etf_v2_1_2.py"
+          fi
+
           CLEAN_CAPITAL="$(printf '%s' "$INPUT_CAPITAL" | tr -d ', ')"
           ARGS=(--capital "$CLEAN_CAPITAL" --summary-md "$GITHUB_STEP_SUMMARY")
 
@@ -104,13 +123,13 @@ jobs:
           fi
 
           mkdir -p ./reports
-          python validate_tactical_etf_v2_1_2.py "${ARGS[@]}" | tee ./reports/v2_1_2_report.md
+          python "$SCRIPT" "${ARGS[@]}" | tee "./reports/${INPUT_VERSION}_report.md"
 
       - name: Upload report, trade logs & ETF CSV cache
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tactical-etf-v2-1-2-${{ inputs.source }}
+          name: tactical-etf-${{ inputs.version }}-${{ inputs.source }}
           path: |
             ./reports/
             ./etf_data/
