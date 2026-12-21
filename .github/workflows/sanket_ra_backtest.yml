@@ -4,21 +4,32 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "Backtest mode (demo-wf for synthetic test, csv-dir for real NSE CSVs)"
+        description: "Backtest mode (angelone-5y fetches real 5y data, csv-dir uses repo CSVs, demo-wf is synthetic)"
         required: true
-        default: "demo-wf"
+        default: "angelone-5y"
         type: choice
         options:
+          - angelone-5y
+          - csv-dir
           - demo-wf
           - demo-portfolio
-          - csv-dir
+      years:
+        description: "Years of 1-minute NSE history to fetch (used when run_mode=angelone-5y)"
+        required: false
+        default: "5"
+        type: string
+      symbols:
+        description: "Optional comma-separated NSE symbols (blank = default 20 liquid NIFTY 50 F&O stocks)"
+        required: false
+        default: ""
+        type: string
       csv_dir:
-        description: "Folder of 1-minute NSE CSVs (used when run_mode=csv-dir)"
+        description: "Folder of 1-minute NSE CSVs"
         required: false
         default: "data/nse_1m"
         type: string
       bhavcopy_dir:
-        description: "Optional folder of NSE F&O bhavcopies / fo_mktlots"
+        description: "Optional folder of NSE F&O bhavcopies / fo_mktlots to build nse_fno_history.csv"
         required: false
         default: "data/nse_bhavcopies"
         type: string
@@ -53,7 +64,7 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -68,11 +79,43 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy
+          pip install pandas numpy requests
+          if [ "${{ inputs.run_mode }}" = "angelone-5y" ]; then
+            pip install smartapi-python pyotp logzero websocket-client pycryptodome
+          fi
+
+      - name: Restore cached 1-minute NSE CSVs
+        if: ${{ inputs.run_mode == 'angelone-5y' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ inputs.csv_dir }}
+            data/.cache
+          key: sanket-ra-nse-1m-${{ inputs.years }}y-${{ github.run_id }}
+          restore-keys: |
+            sanket-ra-nse-1m-${{ inputs.years }}y-
+            sanket-ra-nse-1m-
+
+      - name: Fetch 5-year 1-minute NSE data from Angel One SmartAPI
+        if: ${{ inputs.run_mode == 'angelone-5y' }}
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: |
+          SYM_FLAG=""
+          if [ -n "${{ inputs.symbols }}" ]; then
+            SYM_FLAG="--symbols ${{ inputs.symbols }}"
+          fi
+          python3 fetch_angelone_1m.py \
+            --years "${{ inputs.years }}" \
+            --out-dir "${{ inputs.csv_dir }}" \
+            $SYM_FLAG
 
       - name: Build dated NSE F&O membership CSV (if bhavcopies exist)
         id: build_fno
-        if: ${{ inputs.run_mode == 'csv-dir' }}
+        if: ${{ inputs.run_mode == 'csv-dir' || inputs.run_mode == 'angelone-5y' }}
         run: |
           if [ -d "${{ inputs.bhavcopy_dir }}" ] && [ -n "$(ls -A "${{ inputs.bhavcopy_dir }}" 2>/dev/null)" ]; then
             python3 build_nse_fno_history.py \
@@ -84,6 +127,7 @@ jobs:
             echo "Using pre-existing nse_fno_history.csv"
             echo "has_fno=true" >> "$GITHUB_OUTPUT"
           else
+            echo "No bhavcopy folder or nse_fno_history.csv found; running without F&O membership filter."
             echo "has_fno=false" >> "$GITHUB_OUTPUT"
           fi
 
