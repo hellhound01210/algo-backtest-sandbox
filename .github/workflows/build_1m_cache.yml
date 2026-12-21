@@ -1,0 +1,123 @@
+name: Build NSE 1m Historical Data Cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Years of 1-minute NSE history to cache"
+        required: true
+        default: "5"
+        type: string
+      batch_size:
+        description: "Max symbols to fetch per run (26 = finishes NIFTY 50 in 2 runs safely under hourly API limit)"
+        required: false
+        default: "26"
+        type: string
+      release_tag:
+        description: "GitHub Release tag storing the persistent bundle"
+        required: false
+        default: "nifty-1m-cache"
+        type: string
+      symbols:
+        description: "Optional comma-separated NSE symbols (blank = default NIFTY 50 + NIFTYBEES)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow requests smartapi-python pyotp logzero websocket-client pycryptodome
+
+      - name: Restore previous Release bundle (if exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data/nse_1m_parquet
+          if gh release download "${{ inputs.release_tag }}" -p "nifty_1m_bundle.tar.gz" --clobber 2>/dev/null; then
+            echo "Found existing Release bundle; extracting for incremental update..."
+            tar -xzf nifty_1m_bundle.tar.gz -C data/nse_1m_parquet
+          else
+            echo "No existing Release bundle found; starting fresh."
+          fi
+
+      - name: Fetch 1-minute NSE Parquet batch from Angel One SmartAPI
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: |
+          SYM_FLAG=""
+          if [ -n "${{ inputs.symbols }}" ]; then
+            SYM_FLAG="--symbols ${{ inputs.symbols }}"
+          fi
+          python3 build_1m_cache.py \
+            --years "${{ inputs.years }}" \
+            --batch-size "${{ inputs.batch_size }}" \
+            --data-dir data/nse_1m_parquet \
+            --bundle-out nifty_1m_bundle.tar.gz \
+            --manifest-out manifest.csv \
+            --audit-out audit_summary.txt \
+            $SYM_FLAG
+
+      - name: Publish / update GitHub Release cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Persistent ${{ inputs.years }}-year 1-minute NSE Parquet bundle with manifest.csv and corporate-action audit."
+          if gh release view "${{ inputs.release_tag }}" >/dev/null 2>&1; then
+            gh release upload "${{ inputs.release_tag }}" \
+              nifty_1m_bundle.tar.gz manifest.csv audit_summary.txt --clobber
+            gh release edit "${{ inputs.release_tag }}" --notes "$NOTES"
+          else
+            gh release create "${{ inputs.release_tag }}" \
+              nifty_1m_bundle.tar.gz manifest.csv audit_summary.txt \
+              --title "NSE 1m Historical Data Cache" \
+              --notes "$NOTES"
+          fi
+
+      - name: Publish audit summary to Job Summary
+        if: always() && hashFiles('audit_summary.txt') != ''
+        run: |
+          echo "## NSE 1m Data Cache Audit" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat audit_summary.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send Telegram alert
+        if: always() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_ID != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          body = Path("audit_summary.txt").read_text(encoding="utf-8") if Path("audit_summary.txt").exists() else "1m cache build finished."
+          text = ("NSE 1m Release Cache Updated (Run #${{ github.run_number }})\n\n" + body)[:4000]
+          url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+          payload = json.dumps({"chat_id": os.environ["TELEGRAM_ID"], "text": text}).encode("utf-8")
+          req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              print("Telegram status:", resp.status)
+          EOF
