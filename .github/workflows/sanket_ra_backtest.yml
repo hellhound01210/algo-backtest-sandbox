@@ -1,0 +1,161 @@
+name: Sanket-RA Walk-Forward Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "Backtest mode (demo-wf for synthetic test, csv-dir for real NSE CSVs)"
+        required: true
+        default: "demo-wf"
+        type: choice
+        options:
+          - demo-wf
+          - demo-portfolio
+          - csv-dir
+      csv_dir:
+        description: "Folder of 1-minute NSE CSVs (used when run_mode=csv-dir)"
+        required: false
+        default: "data/nse_1m"
+        type: string
+      bhavcopy_dir:
+        description: "Optional folder of NSE F&O bhavcopies / fo_mktlots"
+        required: false
+        default: "data/nse_bhavcopies"
+        type: string
+      capital:
+        description: "Initial capital in INR"
+        required: false
+        default: "500000"
+        type: string
+      segment:
+        description: "NSE segment (FY 2026-27 STT rates)"
+        required: false
+        default: "equity_mis"
+        type: choice
+        options:
+          - equity_mis
+          - index_futures
+          - index_options
+      is_months:
+        description: "Walk-forward in-sample months"
+        required: false
+        default: "12"
+        type: string
+      oos_months:
+        description: "Walk-forward out-of-sample months"
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy
+
+      - name: Build dated NSE F&O membership CSV (if bhavcopies exist)
+        id: build_fno
+        if: ${{ inputs.run_mode == 'csv-dir' }}
+        run: |
+          if [ -d "${{ inputs.bhavcopy_dir }}" ] && [ -n "$(ls -A "${{ inputs.bhavcopy_dir }}" 2>/dev/null)" ]; then
+            python3 build_nse_fno_history.py \
+              --input-dir "${{ inputs.bhavcopy_dir }}" \
+              --output nse_fno_history.csv \
+              --format snapshot
+            echo "has_fno=true" >> "$GITHUB_OUTPUT"
+          elif [ -f "nse_fno_history.csv" ]; then
+            echo "Using pre-existing nse_fno_history.csv"
+            echo "has_fno=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_fno=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Sanket-RA Backtester
+        run: |
+          set -o pipefail
+          if [ "${{ inputs.run_mode }}" = "demo-wf" ]; then
+            python3 sanket_ra_backtester.py \
+              --demo-wf \
+              --capital "${{ inputs.capital }}" \
+              --segment "${{ inputs.segment }}" \
+              --is-months "${{ inputs.is_months }}" \
+              --oos-months "${{ inputs.oos_months }}" \
+              --export-trades oos_trades.csv | tee backtest_report.txt
+          elif [ "${{ inputs.run_mode }}" = "demo-portfolio" ]; then
+            python3 sanket_ra_backtester.py \
+              --demo-portfolio \
+              --capital "${{ inputs.capital }}" \
+              --segment "${{ inputs.segment }}" \
+              --export-trades oos_trades.csv | tee backtest_report.txt
+          else
+            FNO_FLAG=""
+            if [ "${{ steps.build_fno.outputs.has_fno }}" = "true" ]; then
+              FNO_FLAG="--fno-membership nse_fno_history.csv"
+            fi
+            python3 sanket_ra_backtester.py \
+              --csv-dir "${{ inputs.csv_dir }}" \
+              $FNO_FLAG \
+              --walk-forward \
+              --capital "${{ inputs.capital }}" \
+              --segment "${{ inputs.segment }}" \
+              --is-months "${{ inputs.is_months }}" \
+              --oos-months "${{ inputs.oos_months }}" \
+              --export-trades oos_trades.csv | tee backtest_report.txt
+          fi
+
+      - name: Publish report to GitHub Job Summary
+        if: always() && hashFiles('backtest_report.txt') != ''
+        run: |
+          echo "## Sanket-RA Backtest Summary (${{ inputs.run_mode }})" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat backtest_report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload backtest report and trade log artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanket-ra-backtest-${{ inputs.run_mode }}-${{ github.run_number }}
+          path: |
+            backtest_report.txt
+            oos_trades.csv
+            nse_fno_history.csv
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Send Telegram summary alert
+        if: always() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_ID != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          report = Path("backtest_report.txt").read_text(encoding="utf-8") if Path("backtest_report.txt").exists() else "Backtest finished with no report output."
+          header = "Sanket-RA GitHub Actions Backtest (${{ inputs.run_mode }} | Run #${{ github.run_number }})\n\n"
+          text = (header + report)[:4000]
+          url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+          payload = json.dumps({"chat_id": os.environ["TELEGRAM_ID"], "text": text}).encode("utf-8")
+          req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              print("Telegram status:", resp.status)
+          EOF
