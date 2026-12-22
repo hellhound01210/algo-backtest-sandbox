@@ -651,24 +651,24 @@ def summarize_metrics(
     oos_pf = calc_profit_factor(oos_pnls)
 
     return {
-        "variant": cfg.name,
-        "slippage_bps": cfg.slippage_bps,
+        "variant": str(cfg.name),
+        "slippage_bps": float(cfg.slippage_bps),
         "final_equity": round(float(eq.iloc[-1]), 2),
-        "full_cagr_pct": round(full_cagr * 100, 2),
-        "full_maxdd_pct": round(full_dd * 100, 2),
-        "full_calmar": round(full_calmar, 2),
-        "net_pf": round(net_pf, 2),
-        "ex_top5_net_pf": round(ex_top5_pf, 2),
-        "winter_18_19_dd_pct": round(winter_dd * 100, 2),
-        "oos_cagr_pct": round(oos_cagr * 100, 2),
-        "oos_maxdd_pct": round(oos_dd * 100, 2),
-        "oos_net_pf": round(oos_pf, 2),
-        "trades": len(trades),
-        "blocked_buys": blocked_buys,
-        "trapped_exits": trapped_exits,
-        "max_trap_days": max_trap_days,
-        "delist_hits": delist_hits,
-        "total_friction_inr": round(total_friction, 2),
+        "full_cagr_pct": round(float(full_cagr) * 100.0, 2),
+        "full_maxdd_pct": round(float(full_dd) * 100.0, 2),
+        "full_calmar": round(float(full_calmar), 2),
+        "net_pf": round(float(net_pf), 2),
+        "ex_top5_net_pf": round(float(ex_top5_pf), 2),
+        "winter_18_19_dd_pct": round(float(winter_dd) * 100.0, 2),
+        "oos_cagr_pct": round(float(oos_cagr) * 100.0, 2),
+        "oos_maxdd_pct": round(float(oos_dd) * 100.0, 2),
+        "oos_net_pf": round(float(oos_pf), 2),
+        "trades": int(len(trades)),
+        "blocked_buys": int(blocked_buys),
+        "trapped_exits": int(trapped_exits),
+        "max_trap_days": int(max_trap_days),
+        "delist_hits": int(delist_hits),
+        "total_friction_inr": round(float(total_friction), 2),
     }
 
 
@@ -688,13 +688,13 @@ def evaluate_kill_gates(base: Dict, stress: Optional[Dict]) -> Dict[str, bool]:
         and base["oos_net_pf"] >= 1.30
     )
     return {
-        "G1_Alpha_27pct": g1,
-        "G2_Calmar_DD": g2,
-        "G3_Stress_40bps": g3,
-        "G4_ExTop5_PF": g4,
-        "G5_Winter1819": g5,
-        "G6_OOS_2526": g6,
-        "ALL_PASSED": all([g1, g2, g3, g4, g5, g6]),
+        "G1_Alpha_27pct": bool(g1),
+        "G2_Calmar_DD": bool(g2),
+        "G3_Stress_40bps": bool(g3),
+        "G4_ExTop5_PF": bool(g4),
+        "G5_Winter1819": bool(g5),
+        "G6_OOS_2526": bool(g6),
+        "ALL_PASSED": bool(all([g1, g2, g3, g4, g5, g6])),
     }
 
 
@@ -757,6 +757,8 @@ def run_selftest() -> None:
     print("[SELFTEST] Result:", json.dumps(res, indent=2))
     assert res["trades"] > 0, "Expected trades in self-test"
     assert res["total_friction_inr"] > 0, "Expected positive friction"
+    gates = evaluate_kill_gates(res, res)
+    json.dumps({"base": res, "gates": gates})
     print("[SELFTEST] PASSED.")
 
 
@@ -854,7 +856,7 @@ def main() -> None:
     print("\n" + summary_text)
 
     with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+        json.dump(report, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
     print(f"\n[SAVED] {args.out}")
     send_telegram(summary_text)
 
