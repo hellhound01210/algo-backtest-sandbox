@@ -1,0 +1,47 @@
+name: Engine 1 Adversarial Backtest (NIFTY 500)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas yfinance
+
+      - name: Restore OHLCV cache
+        uses: actions/cache@v4
+        with:
+          path: data_cache
+          key: nse500-ohlcv-${{ hashFiles('backtest_engine1_n500.py') }}
+          restore-keys: |
+            nse500-ohlcv-
+
+      - name: Run offline self-test
+        run: python backtest_engine1_n500.py --selftest
+
+      - name: Run full Engine 1 adversarial backtest
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: python backtest_engine1_n500.py --cache-dir data_cache --out results_engine1_n500.json
+
+      - name: Upload JSON report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: engine1-n500-results
+          path: results_engine1_n500.json
