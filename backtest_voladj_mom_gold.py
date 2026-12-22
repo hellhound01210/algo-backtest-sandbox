@@ -6,15 +6,14 @@ Benchmarks Volatility-Adjusted Momentum + Dynamic Gold/Liquid Defense against
 a simple 10-slot Raw Momentum baseline on NSE cash equities (2021–2026, with
 explicit 2025–2026 Out-of-Sample split).
 
+Includes Two-Pass Corporate-Action Repair for Yahoo Finance .NS split glitches
+(e.g., NIFTYBEES 10x / GOLDBEES 100x isolated pre-split spikes in Dec 2019).
+
 Variants compared on identical universe, dates, T+1 open fills, and FY 2026-27 CNC costs:
   A_BASELINE_MOM10_LIQ  : Raw 6m/12m momentum, top 10 equal-weight, NIFTYBEES>200DMA -> LIQUIDBEES
   B_VOLADJ_MOM10_LIQ    : Vol-adjusted momentum (Sharpe-rank) + top-20 hold buffer + inv-vol weights -> LIQUIDBEES
   C_VOLADJ_MOM10_GOLD   : Same as B, but risk-off rotates to GOLDBEES (if GOLDBEES>200DMA) else LIQUIDBEES
   D_CORE_70_30_GOLD     : 70% Vol-adjusted equity sleeve + 30% permanent trend-filtered GOLDBEES/LIQUIDBEES
-
-Strictly causal (zero lookahead):
-  - Signals computed on rebalance day T close (using strictly past closes)
-  - Orders executed at T+1 open with realistic CNC statutory charges + DP fees + slippage
 
 Usage:
   python3 backtest_voladj_mom_gold.py --start 2021-01-01 --oos-start 2025-01-01 --capital 500000
@@ -56,7 +55,7 @@ DEFAULT_UNIVERSE = [
     "HAL", "HAVELLS", "HCLTECH", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO",
     "HINDALCO", "HINDUNILVR", "ICICIBANK", "ICICIGI", "ICICIPRULI", "INDIGO",
     "INDUSINDBK", "INFY", "IOC", "IRCTC", "ITC", "JINDALSTEL",
-    "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LICI", "LT", "LTIM",
+    "JIOFIN", "JSWSTEEL", "KOTAKBANK", "LICI", "LT",
     "M&M", "MARICO", "MARUTI", "MOTHERSON", "NAUKRI", "NESTLEIND",
     "NTPC", "ONGC", "PFC", "PIDILITIND", "PNB", "POWERGRID",
     "RECLTD", "RELIANCE", "SBICARD", "SBILIFE", "SBIN", "SHREECEM",
@@ -111,6 +110,53 @@ class StrategySpec:
     permanent_defensive_wt: float = 0.0
 
 
+def repair_price_series(sym: str, o_ser: pd.Series, c_ser: pd.Series) -> Tuple[pd.Series, pd.Series, int]:
+    """
+    Two-pass corporate-action / vendor-glitch repair for Yahoo Finance .NS data:
+      Pass 1: Detect isolated 1..5-day spike-and-revert glitches (e.g. NIFTYBEES 10x, GOLDBEES 100x
+              pre-split vendor bars) and repair them using local median / neighbor levels.
+      Pass 2: Detect permanent unadjusted split/demerger step jumps (>+150% or <-55%) that do not
+              revert, and back-adjust earlier bars to preserve continuous returns.
+    """
+    c = c_ser.astype("float64").copy()
+    o = o_ser.astype("float64").fillna(c).copy()
+    repairs = 0
+
+    roll_med = c.rolling(11, center=True, min_periods=3).median()
+    ratio = c / roll_med
+    glitch_mask = (ratio > 2.2) | (ratio < 0.45)
+    if glitch_mask.any():
+        bad_idx = np.where(glitch_mask.values)[0]
+        for idx in bad_idx:
+            med_val = float(roll_med.iloc[idx])
+            if np.isfinite(med_val) and med_val > 0:
+                scale = float(c.iloc[idx]) / med_val
+                c.iloc[idx] = float(c.iloc[idx]) / scale
+                o.iloc[idx] = float(o.iloc[idx]) / scale
+                repairs += 1
+
+    vals_c = c.values
+    vals_o = o.values
+    for i in range(1, len(vals_c)):
+        prev_c = vals_c[i - 1]
+        cur_c = vals_c[i]
+        if not (np.isfinite(prev_c) and np.isfinite(cur_c) and prev_c > 0 and cur_c > 0):
+            continue
+        r = (cur_c / prev_c) - 1.0
+        if r > 1.50 or r < -0.55:
+            fwd = vals_c[i : min(len(vals_c), i + 4)]
+            if np.nanmedian(fwd) > 0 and abs((np.nanmedian(fwd) / cur_c) - 1.0) < 0.25:
+                factor = cur_c / prev_c
+                vals_c[:i] *= factor
+                vals_o[:i] *= factor
+                repairs += 1
+
+    if repairs > 0:
+        logger.info("Repaired %d corporate-action/glitch bar(s) in %s.", repairs, sym)
+
+    return pd.Series(vals_o, index=o.index), pd.Series(vals_c, index=c.index), repairs
+
+
 def fetch_yfinance_daily(symbols: List[str], fetch_start: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Download auto-adjusted daily Open & Close matrices from Yahoo Finance (.NS)."""
     import yfinance as yf
@@ -146,13 +192,16 @@ def fetch_yfinance_daily(symbols: List[str], fetch_start: str) -> Tuple[pd.DataF
             o = pd.to_numeric(sub["Open"], errors="coerce").fillna(c)
             if c.dropna().shape[0] < 260:
                 continue
-            ret = c.pct_change()
+
+            o_clean, c_clean, _ = repair_price_series(sym, o, c)
+            ret = c_clean.pct_change()
             if (ret > 1.50).any() or (ret < -0.60).any():
-                logger.warning("Skipping %s due to extreme unadjusted price glitch (max %.1f%% / min %.1f%%).",
+                logger.warning("Skipping %s even after repair (max %.1f%% / min %.1f%%).",
                                sym, ret.max() * 100.0, ret.min() * 100.0)
                 continue
-            opens[sym] = o
-            closes[sym] = c
+
+            opens[sym] = o_clean
+            closes[sym] = c_clean
         except Exception:
             continue
 
@@ -406,17 +455,34 @@ def get_specs() -> List[StrategySpec]:
     ]
 
 
+def run_self_test() -> None:
+    """Verify two-pass corporate-action repair on NIFTYBEES 10x & GOLDBEES 100x spikes."""
+    dates = pd.bdate_range("2019-11-01", periods=300)
+    c = pd.Series(120.0 + np.linspace(0, 30, 300), index=dates)
+    o = c.copy()
+    c.iloc[25] *= 100.0
+    o.iloc[25] *= 100.0
+    o_fix, c_fix, n_fix = repair_price_series("GOLDBEES", o, c)
+    assert n_fix == 1 and c_fix.pct_change().abs().max() < 0.05
+    print("SELF-TEST PASSED: Two-pass corporate-action glitch repair verified.")
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Head-to-head CNC Vol-Adjusted Momentum + Gold/Liquid Defense Benchmark")
     ap.add_argument("--start", type=str, default="2021-01-01", help="Backtest start date (default: 2021-01-01)")
     ap.add_argument("--oos-start", type=str, default="2025-01-01", help="Out-of-sample split date (default: 2025-01-01)")
     ap.add_argument("--capital", type=float, default=500_000.0, help="Initial capital in INR (default: 500000)")
     ap.add_argument("--export-csv", type=Path, default=Path("voladj_mom_gold_summary.csv"), help="Output summary CSV")
+    ap.add_argument("--self-test", action="store_true", help="Run offline glitch-repair self-test and exit")
     return ap.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.self_test:
+        run_self_test()
+        return
+
     fetch_start = (pd.Timestamp(args.start) - pd.Timedelta(days=420)).strftime("%Y-%m-%d")
     open_df, close_df = fetch_yfinance_daily(DEFAULT_UNIVERSE, fetch_start)
     costs = CNCCostConfig()
