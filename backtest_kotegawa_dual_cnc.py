@@ -351,7 +351,7 @@ def _standardize_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
         df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None).dt.normalize()
         df = df.set_index("Date")
     else:
-        df.index = pd.to_datetime(df.index).tz_localize(None).dt.normalize()
+        df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
         df.index.name = "Date"
 
     required = ["Open", "High", "Low", "Close", "Volume"]
@@ -434,7 +434,9 @@ def fetch_yfinance_universe(
                     if len(clean) >= 20:
                         raw[sym] = clean
                         clean.to_parquet(cache_dir / f"{sym}.parquet")
-                except Exception:
+                except Exception as exc:
+                    if len(raw) == 0:
+                        print(f"[WARN] Parse error on {sym}: {type(exc).__name__}: {exc}")
                     continue
             time.sleep(0.4)
 
