@@ -2,13 +2,14 @@
 """
 backtest_voladj_mom_gold.py — 13-Year (2013–2026) Multi-Regime CNC Stress Test
 ==============================================================================
-Benchmarks Volatility-Adjusted Momentum + Dynamic Gold/Liquid Defense against
-a simple 10-slot Raw Momentum baseline across 13+ years of NSE data.
+Benchmarks Volatility-Adjusted Momentum + Capped Fast-Exit Gold/Liquid Defense
+(50% GOLDBEES / 50% LIQUIDBEES with 50d & 100d SMA gold exits) against
+100% Liquid Defense and Raw Momentum across 13+ years of NSE data.
 
 Includes:
-  - Two-Pass Corporate-Action + Open-Price Glitch Repair (fixes Yahoo Finance .NS split & Open ticks)
+  - Two-Pass Corporate-Action + Pass 3 Open-Price Glitch Repair
   - Leading-NaN backfill for LIQUIDBEES (6.2% annual liquid-fund proxy prior to listing)
-  - 12 historical NSE fallen-angel / ex-NIFTY 100 losers injected to reduce survivorship bias
+  - 11 active historical NSE fallen-angel / ex-NIFTY 100 losers to reduce survivorship bias
   - Exact FY 2026-27 Indian Equity Delivery (CNC) + ETF costs + Rs 15.93 DP + 10 bps slippage
   - 5-Regime Stress Table + OOS Max-DD Peak-to-Trough Holding Diagnostics
 
@@ -114,7 +115,8 @@ class StrategySpec:
     inv_vol_weight: bool
     top_n: int = 10
     hold_buffer_rank: int = 10
-    use_gold_defense: bool = False
+    gold_cap_fraction: float = 0.0        # Fraction of defensive sleeve allowed in GOLDBEES
+    gold_sma_window: int = 200            # Trend filter SMA window for GOLDBEES
     permanent_defensive_wt: float = 0.0
 
 
@@ -156,7 +158,11 @@ def repair_price_series(sym: str, o_ser: pd.Series, c_ser: pd.Series) -> Tuple[p
                 repaired_dates.append(f"{c.index[i].date()}(STEP)")
 
     # Pass 3: Corrupted Open-price guard (Open diverging >25% from same-day Close or <=0)
-    bad_open = (vals_o <= 0) | (vals_o / np.where(vals_c > 0, vals_c, np.nan) > 1.25) | (vals_o / np.where(vals_c > 0, vals_c, np.nan) < 0.75)
+    bad_open = (
+        (vals_o <= 0)
+        | (vals_o / np.where(vals_c > 0, vals_c, np.nan) > 1.25)
+        | (vals_o / np.where(vals_c > 0, vals_c, np.nan) < 0.75)
+    )
     if np.any(bad_open):
         for idx in np.where(bad_open)[0]:
             vals_o[idx] = vals_c[idx]
@@ -314,7 +320,7 @@ def run_backtest(
     tradable_syms = [c for c in close_df.columns if c not in ETFS]
 
     bench_sma200 = close_df[BENCHMARK].rolling(200).mean()
-    gold_sma200 = close_df[GOLD_ETF].rolling(200).mean()
+    gold_sma = close_df[GOLD_ETF].rolling(spec.gold_sma_window).mean()
 
     start_ts = pd.Timestamp(start_date)
     oos_ts = pd.Timestamp(oos_start)
@@ -417,8 +423,7 @@ def run_backtest(
         # 3) Compute next-day rebalance target weights on month-end close
         if i == start_pos or (rebal_flags[i] and i + 1 < len(dates)):
             bench_ok = float(close_df[BENCHMARK].iloc[i]) > float(bench_sma200.iloc[i])
-            gold_ok = float(close_df[GOLD_ETF].iloc[i]) > float(gold_sma200.iloc[i])
-            defensive_sym = GOLD_ETF if (spec.use_gold_defense and gold_ok) else LIQUID_ETF
+            gold_ok = float(close_df[GOLD_ETF].iloc[i]) > float(gold_sma.iloc[i])
 
             target_w: Dict[str, float] = {}
             eq_alloc = (1.0 - spec.permanent_defensive_wt) if bench_ok else 0.0
@@ -449,7 +454,14 @@ def run_backtest(
                     def_alloc += eq_alloc
 
             if def_alloc > 0:
-                target_w[defensive_sym] = target_w.get(defensive_sym, 0.0) + def_alloc
+                if spec.gold_cap_fraction > 0 and gold_ok:
+                    g_wt = def_alloc * spec.gold_cap_fraction
+                    l_wt = def_alloc - g_wt
+                    target_w[GOLD_ETF] = target_w.get(GOLD_ETF, 0.0) + g_wt
+                    if l_wt > 0:
+                        target_w[LIQUID_ETF] = target_w.get(LIQUID_ETF, 0.0) + l_wt
+                else:
+                    target_w[LIQUID_ETF] = target_w.get(LIQUID_ETF, 0.0) + def_alloc
 
             pending_target_weights = target_w
 
@@ -508,10 +520,10 @@ def build_regime_table(eq_curves: Dict[str, pd.Series]) -> pd.DataFrame:
 
 def get_specs() -> List[StrategySpec]:
     return [
-        StrategySpec("A_BASELINE_MOM10_LIQ", vol_adjusted=False, inv_vol_weight=False, top_n=10, hold_buffer_rank=10, use_gold_defense=False, permanent_defensive_wt=0.0),
-        StrategySpec("B_VOLADJ_MOM10_LIQ", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, use_gold_defense=False, permanent_defensive_wt=0.0),
-        StrategySpec("C_VOLADJ_MOM10_GOLD", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, use_gold_defense=True, permanent_defensive_wt=0.0),
-        StrategySpec("D_CORE_70_30_GOLD", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, use_gold_defense=True, permanent_defensive_wt=0.30),
+        StrategySpec("A_BASELINE_MOM10_LIQ", vol_adjusted=False, inv_vol_weight=False, top_n=10, hold_buffer_rank=10, gold_cap_fraction=0.0, gold_sma_window=200),
+        StrategySpec("B_VOLADJ_MOM10_LIQ", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, gold_cap_fraction=0.0, gold_sma_window=200),
+        StrategySpec("E_CAP50_GOLD_SMA50", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, gold_cap_fraction=0.50, gold_sma_window=50),
+        StrategySpec("F_CAP50_GOLD_SMA100", vol_adjusted=True, inv_vol_weight=True, top_n=10, hold_buffer_rank=20, gold_cap_fraction=0.50, gold_sma_window=100),
     ]
 
 
@@ -522,16 +534,18 @@ def run_self_test() -> None:
     o.iloc[40] = 95.0  # +50% corrupted Yahoo Open tick
     o_fix, c_fix, n_fix = repair_price_series("GOLDBEES", o, c)
     assert n_fix == 1 and abs(o_fix.iloc[40] - c_fix.iloc[40]) < 1e-6
-    print("SELF-TEST PASSED: Open-price glitch guard verified.")
+    specs = get_specs()
+    assert len(specs) == 4 and specs[2].gold_cap_fraction == 0.50 and specs[2].gold_sma_window == 50
+    print("SELF-TEST PASSED: Open-price guard & capped fast-exit Gold specs verified.")
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="13-Year Multi-Regime CNC Vol-Adjusted Momentum + Gold Stress Test")
+    ap = argparse.ArgumentParser(description="13-Year Multi-Regime CNC Vol-Adjusted Momentum + Capped Gold Stress Test")
     ap.add_argument("--start", type=str, default="2013-01-01", help="Backtest start date (default: 2013-01-01)")
     ap.add_argument("--oos-start", type=str, default="2025-01-01", help="Out-of-sample split date (default: 2025-01-01)")
     ap.add_argument("--capital", type=float, default=500_000.0, help="Initial capital in INR (default: 500000)")
     ap.add_argument("--export-csv", type=Path, default=Path("voladj_mom_gold_summary.csv"), help="Output summary CSV")
-    ap.add_argument("--self-test", action="store_true", help="Run offline Open-price guard self-test and exit")
+    ap.add_argument("--self-test", action="store_true", help="Run offline self-test and exit")
     return ap.parse_args()
 
 
