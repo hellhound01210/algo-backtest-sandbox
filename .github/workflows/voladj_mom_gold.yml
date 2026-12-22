@@ -1,0 +1,90 @@
+name: CNC Vol-Adjusted Momentum + Gold Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2021-01-01"
+        type: string
+      oos_start:
+        description: "Out-of-sample split date (YYYY-MM-DD)"
+        required: false
+        default: "2025-01-01"
+        type: string
+      capital:
+        description: "Initial capital in INR"
+        required: false
+        default: "500000"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance
+
+      - name: Run Head-to-Head CNC Benchmark
+        run: |
+          set -o pipefail
+          python3 backtest_voladj_mom_gold.py \
+            --start "${{ inputs.start_date }}" \
+            --oos-start "${{ inputs.oos_start }}" \
+            --capital "${{ inputs.capital }}" \
+            --export-csv voladj_mom_gold_summary.csv | tee cnc_benchmark_report.txt
+
+      - name: Publish report to GitHub Job Summary
+        if: always() && hashFiles('cnc_benchmark_report.txt') != ''
+        run: |
+          echo "## CNC Vol-Adjusted Momentum + Gold Benchmark" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat cnc_benchmark_report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnc-voladj-gold-benchmark-${{ github.run_number }}
+          path: |
+            cnc_benchmark_report.txt
+            voladj_mom_gold_summary.csv
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Send Telegram summary alert
+        if: always() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_ID != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python3 - << 'EOF'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          report = Path("cnc_benchmark_report.txt").read_text(encoding="utf-8") if Path("cnc_benchmark_report.txt").exists() else "Benchmark finished."
+          text = ("CNC Vol-Adjusted Momentum + Gold Benchmark (Run #${{ github.run_number }})\n\n" + report)[:4000]
+          url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+          payload = json.dumps({"chat_id": os.environ["TELEGRAM_ID"], "text": text}).encode("utf-8")
+          req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+          with urllib.request.urlopen(req, timeout=10) as resp:
+              print("Telegram status:", resp.status)
+          EOF
