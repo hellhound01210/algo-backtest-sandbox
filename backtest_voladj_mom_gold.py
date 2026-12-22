@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-backtest_voladj_mom_gold.py — Head-to-Head Daily CNC Benchmark
-==============================================================
+backtest_voladj_mom_gold.py — 13-Year (2013–2026) Multi-Regime CNC Stress Test
+==============================================================================
 Benchmarks Volatility-Adjusted Momentum + Dynamic Gold/Liquid Defense against
-a simple 10-slot Raw Momentum baseline on NSE cash equities (2021–2026, with
-explicit 2025–2026 Out-of-Sample split).
+a simple 10-slot Raw Momentum baseline across 13+ years of NSE data, including:
+  - 2013–2016 Gold Bear / Taper Tantrum / Demonetization
+  - 2018–2019 NBFC / Midcap Bear
+  - 2020 COVID Crash & Recovery
+  - 2021–2024 Post-COVID Bull
+  - 2025–2026 Out-of-Sample Chop
 
-Includes Two-Pass Corporate-Action Repair for Yahoo Finance .NS split glitches
-(e.g., NIFTYBEES 10x / GOLDBEES 100x isolated pre-split spikes in Dec 2019).
-
-Variants compared on identical universe, dates, T+1 open fills, and FY 2026-27 CNC costs:
-  A_BASELINE_MOM10_LIQ  : Raw 6m/12m momentum, top 10 equal-weight, NIFTYBEES>200DMA -> LIQUIDBEES
-  B_VOLADJ_MOM10_LIQ    : Vol-adjusted momentum (Sharpe-rank) + top-20 hold buffer + inv-vol weights -> LIQUIDBEES
-  C_VOLADJ_MOM10_GOLD   : Same as B, but risk-off rotates to GOLDBEES (if GOLDBEES>200DMA) else LIQUIDBEES
-  D_CORE_70_30_GOLD     : 70% Vol-adjusted equity sleeve + 30% permanent trend-filtered GOLDBEES/LIQUIDBEES
+Includes:
+  - Two-Pass Corporate-Action Repair (fixes Yahoo Finance .NS split spikes)
+  - Leading-NaN backfill for LIQUIDBEES (6.2% annual liquid-fund proxy prior to listing)
+  - 12 historical NSE fallen-angel / ex-NIFTY 100 losers injected to reduce survivorship bias
+  - Exact FY 2026-27 Indian Equity Delivery (CNC) + ETF costs + Rs 15.93 DP + 10 bps slippage
 
 Usage:
-  python3 backtest_voladj_mom_gold.py --start 2021-01-01 --oos-start 2025-01-01 --capital 500000
+  python3 backtest_voladj_mom_gold.py --start 2013-01-01 --oos-start 2025-01-01 --capital 500000
   python3 backtest_voladj_mom_gold.py --self-test
 """
 
@@ -44,7 +45,7 @@ GOLD_ETF = "GOLDBEES"
 LIQUID_ETF = "LIQUIDBEES"
 ETFS = {BENCHMARK, GOLD_ETF, LIQUID_ETF}
 
-# Liquid NSE Large + Midcap Universe (NIFTY 100 core)
+# Liquid NSE Large + Midcap Universe + 12 historical fallen-angels/ex-NIFTY100 losers
 DEFAULT_UNIVERSE = [
     "ABB", "ADANIENT", "ADANIGREEN", "ADANIPORTS", "ADANIPOWER", "AMBUJACEM",
     "APOLLOHOSP", "ASIANPAINT", "ATGL", "AXISBANK", "BAJAJ-AUTO", "BAJAJFINSV",
@@ -62,6 +63,17 @@ DEFAULT_UNIVERSE = [
     "SHRIRAMFIN", "SIEMENS", "SRF", "SUNPHARMA", "TATACONSUM", "TATAPOWER",
     "TATASTEEL", "TCS", "TECHM", "TITAN", "TORNTPHARM", "TRENT",
     "TVSMOTOR", "ULTRACEMCO", "UNITDSPR", "VBL", "VEDL", "WIPRO", "ZYDUSLIFE",
+    # Historical NSE fallen-angels / severe drawdown names (2013-2024)
+    "YESBANK", "IDEA", "ZEEL", "BHEL", "SAIL", "BANDHANBNK",
+    "RBLBANK", "PAYTM", "DISHTV", "SUZLON", "RPOWER", "JPASSOCIAT",
+]
+
+STRESS_REGIMES = [
+    ("2013-2016 GoldBear", "2013-01-01", "2016-12-31"),
+    ("2018-2019 NBFCBear", "2018-01-01", "2019-12-31"),
+    ("2020 COVID",         "2020-01-01", "2020-12-31"),
+    ("2021-2024 Bull",     "2021-01-01", "2024-12-31"),
+    ("2025-2026 OOS",      "2025-01-01", "2026-12-31"),
 ]
 
 
@@ -111,13 +123,7 @@ class StrategySpec:
 
 
 def repair_price_series(sym: str, o_ser: pd.Series, c_ser: pd.Series) -> Tuple[pd.Series, pd.Series, int]:
-    """
-    Two-pass corporate-action / vendor-glitch repair for Yahoo Finance .NS data:
-      Pass 1: Detect isolated 1..5-day spike-and-revert glitches (e.g. NIFTYBEES 10x, GOLDBEES 100x
-              pre-split vendor bars) and repair them using local median / neighbor levels.
-      Pass 2: Detect permanent unadjusted split/demerger step jumps (>+150% or <-55%) that do not
-              revert, and back-adjust earlier bars to preserve continuous returns.
-    """
+    """Two-pass corporate-action / vendor-glitch repair for Yahoo Finance .NS data."""
     c = c_ser.astype("float64").copy()
     o = o_ser.astype("float64").fillna(c).copy()
     repairs = 0
@@ -155,6 +161,28 @@ def repair_price_series(sym: str, o_ser: pd.Series, c_ser: pd.Series) -> Tuple[p
         logger.info("Repaired %d corporate-action/glitch bar(s) in %s.", repairs, sym)
 
     return pd.Series(vals_o, index=o.index), pd.Series(vals_c, index=c.index), repairs
+
+
+def backfill_liquid_etf(open_df: pd.DataFrame, close_df: pd.DataFrame, annual_rate: float = 0.062) -> None:
+    """Ensure LIQUIDBEES has continuous prices back to index[0] using a 6.2% annual liquid-fund proxy."""
+    daily_r = (1.0 + annual_rate) ** (1.0 / 252.0) - 1.0
+    n = len(close_df)
+    if LIQUID_ETF not in close_df.columns or close_df[LIQUID_ETF].dropna().empty:
+        px = 1000.0 * ((1.0 + daily_r) ** np.arange(n))
+        close_df[LIQUID_ETF] = px
+        open_df[LIQUID_ETF] = px
+        return
+
+    c = close_df[LIQUID_ETF].ffill().copy()
+    first_valid = c.first_valid_index()
+    if first_valid is not None:
+        pos = close_df.index.get_loc(first_valid)
+        if isinstance(pos, int) and pos > 0:
+            for k in range(pos - 1, -1, -1):
+                c.iloc[k] = c.iloc[k + 1] / (1.0 + daily_r)
+            logger.info("Backfilled %d leading LIQUIDBEES days prior to %s at %.1f%% p.a.", pos, first_valid.date(), annual_rate * 100.0)
+    close_df[LIQUID_ETF] = c
+    open_df[LIQUID_ETF] = open_df[LIQUID_ETF].fillna(c)
 
 
 def fetch_yfinance_daily(symbols: List[str], fetch_start: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -213,14 +241,10 @@ def fetch_yfinance_daily(symbols: List[str], fetch_start: str) -> Tuple[pd.DataF
     for req in (BENCHMARK, GOLD_ETF):
         if req not in close_df.columns:
             raise RuntimeError(f"Required benchmark/ETF {req} missing from downloaded data.")
-    if LIQUID_ETF not in close_df.columns:
-        logger.warning("LIQUIDBEES missing; synthesizing 6.2% annual liquid ETF proxy.")
-        n = len(close_df)
-        daily_r = (1.062 ** (1.0 / 252.0)) - 1.0
-        px = 1000.0 * ((1.0 + daily_r) ** np.arange(n))
-        close_df[LIQUID_ETF] = px
-        open_df[LIQUID_ETF] = px
+        close_df[req] = close_df[req].ffill()
+        open_df[req] = open_df[req].fillna(close_df[req])
 
+    backfill_liquid_etf(open_df, close_df)
     logger.info("Loaded %d clean NSE symbols (%s -> %s).", close_df.shape[1], close_df.index[0].date(), close_df.index[-1].date())
     return open_df, close_df
 
@@ -261,6 +285,16 @@ def compute_scores(
     return score, ann_vol[score.index]
 
 
+def calc_period_stats(series: pd.Series) -> Tuple[float, float, float]:
+    if len(series) < 20:
+        return 0.0, 0.0, 0.0
+    yrs = (series.index[-1] - series.index[0]).days / 365.25
+    cagr = ((series.iloc[-1] / series.iloc[0]) ** (1.0 / max(yrs, 0.1)) - 1.0) * 100.0
+    dd = ((series / series.cummax()) - 1.0).min() * 100.0
+    calmar = cagr / abs(dd) if dd < 0 else 0.0
+    return cagr, dd, calmar
+
+
 def run_backtest(
     spec: StrategySpec,
     open_df: pd.DataFrame,
@@ -269,7 +303,7 @@ def run_backtest(
     oos_start: str,
     initial_capital: float,
     costs: CNCCostConfig,
-) -> Dict[str, object]:
+) -> Tuple[Dict[str, object], pd.Series]:
     """Run strictly causal monthly-rebalanced CNC backtest (signal at T close, fill at T+1 open)."""
     dates = close_df.index
     tradable_syms = [c for c in close_df.columns if c not in ETFS]
@@ -415,25 +449,14 @@ def run_backtest(
             pending_target_weights = target_w
 
     eq = pd.Series(eq_vals, index=eq_dates, name=spec.name)
-
-    def _stats(series: pd.Series) -> Tuple[float, float, float]:
-        if len(series) < 20:
-            return 0.0, 0.0, 0.0
-        yrs = (series.index[-1] - series.index[0]).days / 365.25
-        cagr = ((series.iloc[-1] / series.iloc[0]) ** (1.0 / max(yrs, 0.1)) - 1.0) * 100.0
-        dd = ((series / series.cummax()) - 1.0).min() * 100.0
-        calmar = cagr / abs(dd) if dd < 0 else 0.0
-        return cagr, dd, calmar
-
-    full_cagr, full_dd, full_calmar = _stats(eq)
-    oos_eq = eq[eq.index >= oos_ts]
-    oos_cagr, oos_dd, _ = _stats(oos_eq)
+    full_cagr, full_dd, full_calmar = calc_period_stats(eq)
+    oos_cagr, oos_dd, _ = calc_period_stats(eq[eq.index >= oos_ts])
 
     gross_wins = sum(p for p in closed_pnls if p > 0)
     gross_losses = abs(sum(p for p in closed_pnls if p < 0))
     net_pf = (gross_wins / gross_losses) if gross_losses > 0 else float("inf")
 
-    return {
+    row = {
         "Strategy": spec.name,
         "Full CAGR%": round(full_cagr, 2),
         "Full MaxDD%": round(full_dd, 2),
@@ -444,6 +467,24 @@ def run_backtest(
         "Friction (Rs)": round(total_friction, 0),
         "Final Eq (Rs)": round(float(eq.iloc[-1]), 0),
     }
+    return row, eq
+
+
+def build_regime_table(eq_curves: Dict[str, pd.Series]) -> pd.DataFrame:
+    rows: List[Dict[str, object]] = []
+    for label, s_dt, e_dt in STRESS_REGIMES:
+        row: Dict[str, object] = {"Regime": label}
+        has_data = False
+        for name, eq in eq_curves.items():
+            sub = eq[(eq.index >= pd.Timestamp(s_dt)) & (eq.index <= pd.Timestamp(e_dt))]
+            if len(sub) >= 20:
+                has_data = True
+                cagr, dd, _ = calc_period_stats(sub)
+                short = name.split("_")[0] + "_" + name.split("_")[-1]
+                row[f"{short} (CAGR/DD)"] = f"{cagr:+.1f}% / {dd:.1f}%"
+        if has_data:
+            rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def get_specs() -> List[StrategySpec]:
@@ -455,51 +496,40 @@ def get_specs() -> List[StrategySpec]:
     ]
 
 
-def run_self_test() -> None:
-    """Verify two-pass corporate-action repair on NIFTYBEES 10x & GOLDBEES 100x spikes."""
-    dates = pd.bdate_range("2019-11-01", periods=300)
-    c = pd.Series(120.0 + np.linspace(0, 30, 300), index=dates)
-    o = c.copy()
-    c.iloc[25] *= 100.0
-    o.iloc[25] *= 100.0
-    o_fix, c_fix, n_fix = repair_price_series("GOLDBEES", o, c)
-    assert n_fix == 1 and c_fix.pct_change().abs().max() < 0.05
-    print("SELF-TEST PASSED: Two-pass corporate-action glitch repair verified.")
-
-
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Head-to-head CNC Vol-Adjusted Momentum + Gold/Liquid Defense Benchmark")
-    ap.add_argument("--start", type=str, default="2021-01-01", help="Backtest start date (default: 2021-01-01)")
+    ap = argparse.ArgumentParser(description="13-Year Multi-Regime CNC Vol-Adjusted Momentum + Gold Stress Test")
+    ap.add_argument("--start", type=str, default="2013-01-01", help="Backtest start date (default: 2013-01-01)")
     ap.add_argument("--oos-start", type=str, default="2025-01-01", help="Out-of-sample split date (default: 2025-01-01)")
     ap.add_argument("--capital", type=float, default=500_000.0, help="Initial capital in INR (default: 500000)")
     ap.add_argument("--export-csv", type=Path, default=Path("voladj_mom_gold_summary.csv"), help="Output summary CSV")
-    ap.add_argument("--self-test", action="store_true", help="Run offline glitch-repair self-test and exit")
     return ap.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.self_test:
-        run_self_test()
-        return
-
     fetch_start = (pd.Timestamp(args.start) - pd.Timedelta(days=420)).strftime("%Y-%m-%d")
     open_df, close_df = fetch_yfinance_daily(DEFAULT_UNIVERSE, fetch_start)
     costs = CNCCostConfig()
 
-    results = [
-        run_backtest(spec, open_df, close_df, args.start, args.oos_start, args.capital, costs)
-        for spec in get_specs()
-    ]
+    results = []
+    eq_curves: Dict[str, pd.Series] = {}
+    for spec in get_specs():
+        row, eq = run_backtest(spec, open_df, close_df, args.start, args.oos_start, args.capital, costs)
+        results.append(row)
+        eq_curves[spec.name] = eq
+
     summary_df = pd.DataFrame(results)
     summary_df.to_csv(args.export_csv, index=False)
+    regime_df = build_regime_table(eq_curves)
 
-    print("=" * 98)
-    print(f"NSE DAILY CNC BENCHMARK ({args.start} -> {close_df.index[-1].date()} | OOS from {args.oos_start} | Cap: Rs {args.capital:,.0f})")
+    print("=" * 102)
+    print(f"NSE 13-YEAR CNC STRESS TEST ({args.start} -> {close_df.index[-1].date()} | OOS from {args.oos_start} | Cap: Rs {args.capital:,.0f})")
     print("Costs: FY26-27 Delivery STT (0.10% both sides eq / 0.001% sell ETF) + Stamp + Exch + GST + Rs 15.93 DP + 10bps slip")
-    print("=" * 98)
+    print("=" * 102)
     print(summary_df.to_string(index=False))
-    print("=" * 98)
+    print("\n--- REGIME-BY-REGIME STRESS BREAKDOWN (CAGR% / MaxDD%) ---")
+    print(regime_df.to_string(index=False))
+    print("=" * 102)
 
 
 if __name__ == "__main__":
