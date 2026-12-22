@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """
-Adversarial Backtest Engine: Expanding B_VOLADJ_MOM10_LIQ to NIFTY 500 / Smallcap 250
-=====================================================================================
-Implements:
-  - V0_CTRL_N200    : NIFTY 200 + Fallen Angels, NIFTYBEES > SMA200, Top 10 / Hold 20, 10 bps
-  - V1_N500_NIFTY   : NIFTY 500 + Fallen Angels, NIFTYBEES > SMA200, Top 10 / Hold 20, 20 bps
-  - V2_N500_BREADTH : NIFTY 500 + Fallen Angels, Dual Regime (NIFTYBEES + Breadth >= 40%), Top 10 / Hold 20, 20 bps
-  - V3_N500_CONC8   : NIFTY 500 + Fallen Angels, Dual Regime, Top 8 / Hold 16 + Anti-Operator Filter, 20 bps
-  - Stress Runs     : 40 bps/side slippage + Low[t+k] trapped exit + 80% delisting haircut
+Adversarial Backtest Engine v2: NIFTY 500 Momentum with Continuous Drawdown Control
+===================================================================================
+Replaces tombstoned binary 40% breadth switches (V2/V3 whipsaw failures) with
+continuous, non-whipsaw drawdown controls on top of V1_N500_NIFTY:
+
+  - V0_CTRL_N200      : NIFTY 200 + Fallen Angels, NIFTYBEES > SMA200, Top 10 / Hold 20, 10 bps
+  - V1_N500_NIFTY     : NIFTY 500 + Fallen Angels, NIFTYBEES > SMA200, Top 10 / Hold 20, 20 bps
+  - V1A_VOL_TARGET    : V1 + Continuous 18% Portfolio Vol Target (scales equity 25%-100%, rest LIQUIDBEES)
+  - V1B_HALF_THROTTLE : V1 + Soft 50% Exposure Cap when Equal-Weight NIFTY 500 Proxy < SMA200
+  - V1C_VOL_AND_HALF  : V1 + Combined min(Vol Target, 50% Equal-Weight Throttle)
+  - Stress Runs       : 40 bps/side slippage + Low[t+k] trapped exit + 80% delisting haircut
 
 Adversarial Mechanics:
   1. Point-in-Time Liquidity Gate (20d MDTV >= ₹10 Cr entry / ₹5 Cr hold, 0 zero-vol days in 63d, Price >= ₹20)
   2. Fallen-Angel Injection + Delisting Terminal Haircut (-50% base / -80% stress)
-  3. OHLC Circuit-Lock Simulator (rejects Upper-Circuit buys; defers Lower-Circuit sells until unlocked)
+  3. OHLC Circuit-Lock Simulator (rejects Upper-Circuit buys; defers Lower-Circuit sells/trims until unlocked)
   4. Split/Bonus Glitch Guard (masks unadjusted >+40% / <-35% single-day jumps)
   5. FY26-27 NSE Delivery Cost Model (0.10% STT/side + txn + SEBI + 0.015% stamp + GST + ₹15.93 DP/sell)
-  6. Strict IS (2013-2024) / Locked OOS (2025-2026) Split & 6 Automated Kill Gates
+  6. Strict IS (2013-2024) / Locked OOS (2025-2026) Split & 6 Unchanged Kill Gates
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ import os
 import sys
 import time
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -76,14 +79,14 @@ NSE_CSV_URLS = {
 @dataclass
 class VariantConfig:
     name: str
-    universe_key: str          # "nifty200" or "nifty500"
+    universe_key: str               # "nifty200" or "nifty500"
     top_k: int = 10
     hold_buffer: int = 20
-    use_breadth_gate: bool = False
-    breadth_threshold: float = 0.40
-    use_anti_operator: bool = False
-    max_vol_20d: float = 0.90
-    max_lock_days_63d: int = 3
+    use_vol_target: bool = False
+    target_vol: float = 0.18        # 18% annualized portfolio vol target
+    min_vol_exposure: float = 0.25  # Floor equity allocation when risk-on
+    use_ew_half_throttle: bool = False
+    ew_throttle_cap: float = 0.50   # 50% equity cap when EW NIFTY 500 < SMA200
     slippage_bps: float = 20.0
     delist_haircut: float = 0.50
     stress_exit_at_low: bool = False
@@ -149,7 +152,7 @@ def download_ohlcv_bundle(
     start: str = "2011-06-01",
     end: str = END_DATE,
 ) -> Dict[str, pd.DataFrame]:
-    import yfinance as yf  # Imported lazily so --selftest works offline without yfinance
+    import yfinance as yf  # Imported lazily so --selftest works offline
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     bundle_path = cache_dir / "nse500_ohlcv_cache.pkl"
@@ -196,7 +199,6 @@ def download_ohlcv_bundle(
             print(f"[WARN] Batch download error: {exc}")
         time.sleep(0.5)
 
-    # Save updated cache
     try:
         pd.to_pickle(data, bundle_path)
     except Exception as exc:
@@ -205,22 +207,19 @@ def download_ohlcv_bundle(
 
 
 # ---------------------------------------------------------------------------
-# Precomputation: Split-Glitch Guard, Circuit-Lock Matrix, Indicators
+# Precomputation: Split-Glitch Guard, Circuit-Lock Matrix, Equal-Weight Index
 # ---------------------------------------------------------------------------
 def build_aligned_panels(
     raw_data: Dict[str, pd.DataFrame],
     symbols: List[str],
     start_date: str = START_DATE,
     end_date: str = END_DATE,
-) -> Dict[str, pd.DataFrame]:
-    """Build aligned Date x Symbol panels with split-glitch filtering and circuit-lock flags."""
-    # Reference calendar from NIFTYBEES.NS or union of dates
+) -> Dict:
     if "NIFTYBEES.NS" in raw_data and len(raw_data["NIFTYBEES.NS"]) > 100:
         all_dates = raw_data["NIFTYBEES.NS"].index.sort_values().unique()
     else:
         all_dates = pd.DatetimeIndex(sorted({d for df in raw_data.values() for d in df.index}))
 
-    # Normalize timezone-naive DatetimeIndex
     if all_dates.tz is not None:
         all_dates = all_dates.tz_localize(None)
 
@@ -240,14 +239,11 @@ def build_aligned_panels(
         if len(df) < 30:
             continue
 
-        # Split-glitch guard: flag unadjusted single-day jumps > +40% or < -35%
         ret1d = df["Close"].pct_change()
         glitches = (ret1d > 0.40) | (ret1d < -0.35)
         if int(glitches.sum()) > 3:
-            # Corrupt unadjusted series -> drop completely
             continue
 
-        # Reindex to master calendar WITHOUT forward-filling missing prices (preserves delistings)
         re = df.reindex(all_dates)
         opens[sym] = re["Open"]
         highs[sym] = re["High"]
@@ -263,7 +259,6 @@ def build_aligned_panels(
     p_close = pd.DataFrame(closes, index=all_dates)
     p_vol = pd.DataFrame(vols, index=all_dates)
 
-    # Precompute daily returns & circuit locks
     prev_close = p_close.shift(1)
     ret_1d = (p_close / prev_close) - 1.0
     glitch_mask = (ret_1d > 0.40) | (ret_1d < -0.35)
@@ -278,27 +273,27 @@ def build_aligned_panels(
     locked_up = is_locked & (p_close > prev_close)
     locked_down = is_locked & (p_close < prev_close)
 
-    # Liquidity & eligibility indicators (strictly using data up to Close[t])
-    traded_val = p_close * p_vol  # in ₹
+    # Zero-lookahead Equal-Weight Universe Proxy Index (clipped daily returns)
+    clean_ret = ret_1d.mask(glitch_mask).clip(-0.20, 0.20)
+    ew_daily_ret = clean_ret.mean(axis=1, skipna=True).fillna(0.0)
+    ew_index = 100.0 * (1.0 + ew_daily_ret).cumprod()
+    ew_sma200 = ew_index.rolling(200, min_periods=200).mean()
+
+    traded_val = p_close * p_vol
     mdtv_20 = traded_val.rolling(20, min_periods=20).median()
     zero_vol_63 = (p_vol <= 0).rolling(63, min_periods=63).sum()
     valid_days_252 = p_close.notna().rolling(252, min_periods=1).sum()
     sma_200 = p_close.rolling(200, min_periods=200).mean()
 
-    # Vol-adjusted 6m/12m momentum excluding last 5 trading days
     mom_6m = (p_close.shift(5) / p_close.shift(126)) - 1.0
     mom_12m = (p_close.shift(5) / p_close.shift(252)) - 1.0
     vol_126 = ret_1d.rolling(126, min_periods=100).std() * math.sqrt(252.0)
-    vol_20 = ret_1d.rolling(20, min_periods=15).std() * math.sqrt(252.0)
-    lock_days_63 = is_locked.astype(float).rolling(63, min_periods=20).sum()
 
     raw_mom = 0.5 * (mom_6m + mom_12m)
     voladj_score = raw_mom / vol_126.replace(0.0, np.nan)
-    # Mask score for 20 days after any split-glitch event
     recent_glitch = glitch_mask.rolling(20, min_periods=1).max().fillna(0.0) > 0
     voladj_score = voladj_score.mask(recent_glitch)
 
-    # Restrict simulation window
     sim_mask = (all_dates >= pd.Timestamp(start_date)) & (all_dates <= pd.Timestamp(end_date))
     sim_dates = all_dates[sim_mask]
 
@@ -315,11 +310,11 @@ def build_aligned_panels(
         "valid_days_252": valid_days_252,
         "sma_200": sma_200,
         "vol_126": vol_126,
-        "vol_20": vol_20,
-        "lock_days_63": lock_days_63,
         "score": voladj_score,
         "locked_up": locked_up,
         "locked_down": locked_down,
+        "ew_index": ew_index,
+        "ew_sma200": ew_sma200,
         "last_valid_dates": last_valid_dates,
     }
 
@@ -342,11 +337,11 @@ def compute_sell_cost(notional: float, slippage_bps: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Core Adversarial Backtest Simulator
+# Core Adversarial Backtest Simulator (With Partial Trim / Top-Up for Throttles)
 # ---------------------------------------------------------------------------
 def run_backtest(
     cfg: VariantConfig,
-    panels: Dict[str, pd.DataFrame],
+    panels: Dict,
     nifty_series: pd.Series,
     liquid_series: Optional[pd.Series],
 ) -> Dict:
@@ -360,24 +355,22 @@ def run_backtest(
     valid_days_252 = panels["valid_days_252"]
     sma_200 = panels["sma_200"]
     vol_126 = panels["vol_126"]
-    vol_20 = panels["vol_20"]
-    lock_days_63 = panels["lock_days_63"]
     score_df = panels["score"]
     locked_up = panels["locked_up"]
     locked_down = panels["locked_down"]
+    ew_index = panels["ew_index"]
+    ew_sma200 = panels["ew_sma200"]
     last_valid_dates = panels["last_valid_dates"]
 
-    # Align NIFTYBEES and LIQUIDBEES
     nifty_close = nifty_series.reindex(all_dates).ffill()
     nifty_sma200 = nifty_close.rolling(200, min_periods=200).mean()
 
     if liquid_series is not None and len(liquid_series.dropna()) > 100:
         liq_ret = liquid_series.reindex(all_dates).ffill().pct_change().fillna(FALLBACK_LIQUID_DAILY_RET)
-        liq_ret = liq_ret.clip(-0.01, 0.01)  # Guard ETF feed glitches
+        liq_ret = liq_ret.clip(-0.01, 0.01)
     else:
         liq_ret = pd.Series(FALLBACK_LIQUID_DAILY_RET, index=all_dates)
 
-    # Identify month-end rebalance signal dates within sim_dates
     month_series = pd.Series(sim_dates, index=sim_dates)
     rebal_signal_dates = set(pd.DatetimeIndex(month_series.groupby([sim_dates.year, sim_dates.month]).last()))
 
@@ -385,14 +378,13 @@ def run_backtest(
     positions: Dict[str, Position] = {}
     trades: List[TradeRecord] = []
     equity_curve: List[Tuple[pd.Timestamp, float]] = []
+    daily_eq_vals: List[float] = []
 
     blocked_buys = 0
     trapped_exits = 0
     max_trap_days = 0
     delist_hits = 0
     total_friction = 0.0
-
-    # Pending rebalance plan generated at Close[t], executed at Open[t+1]
     pending_target_weights: Optional[Dict[str, float]] = None
 
     final_sim_date = sim_dates[-1]
@@ -402,18 +394,16 @@ def run_backtest(
         if idx > 0 and cash > 0:
             cash *= 1.0 + float(liq_ret.loc[dt])
 
-        # 2. Check delistings for any currently held positions
+        # 2. Check delistings on held positions
         for sym in list(positions.keys()):
             pos = positions[sym]
             last_dt = last_valid_dates.get(sym)
             if last_dt is not None and dt > last_dt and last_dt < final_sim_date:
-                # Symbol terminated/delisted -> force-close at terminal haircut
                 last_px = float(p_close.loc[last_dt, sym])
                 exit_px = last_px * (1.0 - cfg.delist_haircut)
                 gross_proceeds = pos.shares * exit_px
                 sell_cost = compute_sell_cost(gross_proceeds, cfg.slippage_bps)
-                net_proceeds = max(0.0, gross_proceeds - sell_cost)
-                cash += net_proceeds
+                cash += max(0.0, gross_proceeds - sell_cost)
                 total_friction += sell_cost
                 gross_pnl = (exit_px - pos.entry_price) * pos.shares
                 net_pnl = gross_pnl - pos.entry_cost - sell_cost
@@ -421,7 +411,7 @@ def run_backtest(
                 del positions[sym]
                 delist_hits += 1
 
-        # 3. Execute pending exits (including trapped lower-circuit exits) at Open[dt]
+        # 3. Execute pending trapped exits at Open[dt]
         for sym in list(positions.keys()):
             pos = positions[sym]
             if not pos.pending_exit:
@@ -435,7 +425,6 @@ def run_backtest(
                 pos.trap_days += 1
                 max_trap_days = max(max_trap_days, pos.trap_days)
                 continue
-            # Unlocked -> exit!
             exit_px = float(lpx) if (cfg.stress_exit_at_low and pos.trap_days > 0 and pd.notna(lpx) and lpx > 0) else float(opx)
             gross_proceeds = pos.shares * exit_px
             sell_cost = compute_sell_cost(gross_proceeds, cfg.slippage_bps)
@@ -448,12 +437,12 @@ def run_backtest(
             trades.append(TradeRecord(sym, pos.entry_date, dt, gross_pnl, pos.entry_cost + sell_cost, net_pnl, "TRAPPED_EXIT" if pos.trap_days > 0 else "REBALANCE", pos.trap_days))
             del positions[sym]
 
-        # 4. Execute scheduled rebalance orders generated at Close[t-1] on Open[dt]
+        # 4. Execute scheduled rebalance orders at Open[dt]
         if pending_target_weights is not None:
             targets = pending_target_weights
             pending_target_weights = None
 
-            # 4a. Flag & attempt sells for symbols NOT in targets
+            # 4a. Full exits for symbols dropped from target set
             for sym in list(positions.keys()):
                 if sym in targets:
                     continue
@@ -474,19 +463,65 @@ def run_backtest(
                 trades.append(TradeRecord(sym, pos.entry_date, dt, gross_pnl, pos.entry_cost + sell_cost, net_pnl, "REBALANCE", 0))
                 del positions[sym]
 
-            # 4b. Compute current total equity at Open[dt] for target sizing
+            # 4b. Compute current total equity at Open[dt]
             open_eq = cash
             for sym, pos in positions.items():
                 px = p_open.loc[dt, sym]
                 if pd.isna(px) or px <= 0:
-                    px = p_close.loc[:dt, sym].dropna().iloc[-1]
+                    prev_vals = p_close.loc[:dt, sym].dropna()
+                    px = float(prev_vals.iloc[-1]) if len(prev_vals) else pos.entry_price
                 open_eq += pos.shares * float(px)
 
-            # 4c. Buy new entries (no chasing if locked up)
+            # 4c. Partial trims on retained positions when vol/throttle cuts target weight by >20% relative
+            if cfg.use_vol_target or cfg.use_ew_half_throttle:
+                for sym, pos in list(positions.items()):
+                    if sym not in targets or pos.pending_exit:
+                        continue
+                    opx = p_open.loc[dt, sym]
+                    if pd.isna(opx) or opx <= 0 or bool(locked_down.loc[dt, sym]):
+                        continue
+                    cur_val = pos.shares * float(opx)
+                    tgt_val = open_eq * targets[sym]
+                    if cur_val > tgt_val * 1.20 and (cur_val - tgt_val) >= 5_000.0:
+                        trim_val = cur_val - tgt_val
+                        trim_shares = trim_val / float(opx)
+                        frac = min(1.0, trim_shares / pos.shares)
+                        sell_cost = compute_sell_cost(trim_val, cfg.slippage_bps)
+                        cash += max(0.0, trim_val - sell_cost)
+                        total_friction += sell_cost
+                        alloc_entry_cost = pos.entry_cost * frac
+                        gross_pnl = (float(opx) - pos.entry_price) * trim_shares
+                        net_pnl = gross_pnl - alloc_entry_cost - sell_cost
+                        trades.append(TradeRecord(sym, pos.entry_date, dt, gross_pnl, alloc_entry_cost + sell_cost, net_pnl, "THROTTLE_TRIM", 0))
+                        pos.shares -= trim_shares
+                        pos.entry_cost -= alloc_entry_cost
+
+            # 4d. Buy new entries & partial top-ups when throttle releases (blocked if Locked Up)
             for sym, wt in targets.items():
-                if sym in positions:
-                    continue  # Keep existing winners without churning DP/STT on tiny weight drifts
                 opx = p_open.loc[dt, sym]
+                if sym in positions:
+                    if not (cfg.use_vol_target or cfg.use_ew_half_throttle):
+                        continue
+                    if pd.isna(opx) or opx <= 0 or bool(locked_up.loc[dt, sym]):
+                        continue
+                    pos = positions[sym]
+                    cur_val = pos.shares * float(opx)
+                    tgt_val = open_eq * wt
+                    if tgt_val > cur_val * 1.25:
+                        add_alloc = min(tgt_val - cur_val, cash * 0.995)
+                        if add_alloc >= 5_000.0:
+                            est_cost = compute_buy_cost(add_alloc, cfg.slippage_bps)
+                            net_add = add_alloc - est_cost
+                            if net_add > 0 and add_alloc <= cash:
+                                add_shares = net_add / float(opx)
+                                total_shares = pos.shares + add_shares
+                                pos.entry_price = (pos.entry_price * pos.shares + float(opx) * add_shares) / total_shares
+                                pos.shares = total_shares
+                                pos.entry_cost += est_cost
+                                cash -= add_alloc
+                                total_friction += est_cost
+                    continue
+
                 if pd.isna(opx) or opx <= 0 or bool(locked_up.loc[dt, sym]):
                     blocked_buys += 1
                     continue
@@ -511,46 +546,52 @@ def run_backtest(
                 cpx = float(prev_vals.iloc[-1]) if len(prev_vals) else pos.entry_price
             mtm_equity += pos.shares * float(cpx)
         equity_curve.append((dt, mtm_equity))
+        daily_eq_vals.append(mtm_equity)
 
-        # 6. Generate Rebalance Signal strictly at Close[dt] for execution on Open[dt+1]
+        # 6. Generate Rebalance Signal strictly at Close[dt] for Open[dt+1]
         if dt in rebal_signal_dates and dt < final_sim_date:
             n_px = float(nifty_close.loc[dt]) if pd.notna(nifty_close.loc[dt]) else np.nan
             n_sma = float(nifty_sma200.loc[dt]) if pd.notna(nifty_sma200.loc[dt]) else np.nan
             nifty_ok = pd.notna(n_px) and pd.notna(n_sma) and (n_px > n_sma)
 
-            # Compute universe breadth strictly on PIT-eligible symbols
-            c_row = p_close.loc[dt]
-            sma_row = sma_200.loc[dt]
-            mdtv_row = mdtv_20.loc[dt]
-            zvol_row = zero_vol_63.loc[dt]
-            vdays_row = valid_days_252.loc[dt]
-            v126_row = vol_126.loc[dt]
-            v20_row = vol_20.loc[dt]
-            lck63_row = lock_days_63.loc[dt]
-            sc_row = score_df.loc[dt]
-
-            base_elig = (
-                c_row.notna()
-                & sma_row.notna()
-                & (vdays_row >= 252)
-                & (c_row >= 20.0)
-                & (zvol_row == 0)
-            )
-            hold_elig = base_elig & (mdtv_row >= 5e7)      # ₹5 Cr MDTV to hold
-            entry_elig = base_elig & (mdtv_row >= 10e7)    # ₹10 Cr MDTV to enter
-
-            if cfg.use_anti_operator:
-                entry_elig = entry_elig & (v20_row <= cfg.max_vol_20d) & (lck63_row <= cfg.max_lock_days_63d)
-
-            elig_count = int(hold_elig.sum())
-            above_sma = int((hold_elig & (c_row > sma_row)).sum())
-            breadth = (above_sma / elig_count) if elig_count > 0 else 0.0
-            breadth_ok = (not cfg.use_breadth_gate) or (breadth >= cfg.breadth_threshold)
-
-            if not (nifty_ok and breadth_ok):
-                pending_target_weights = {}  # 100% LIQUIDBEES risk-off
+            if not nifty_ok:
+                pending_target_weights = {}
             else:
-                # Rank all trend-passing candidates by vol-adjusted momentum score
+                # Compute continuous exposure scalar (1.0 default)
+                exposure = 1.0
+
+                if cfg.use_vol_target and len(daily_eq_vals) >= 22:
+                    recent_eq = np.array(daily_eq_vals[-21:], dtype=float)
+                    recent_rets = np.diff(recent_eq) / recent_eq[:-1]
+                    realized_vol = float(np.std(recent_rets, ddof=1) * math.sqrt(252.0))
+                    if realized_vol > 1e-6:
+                        vol_scalar = min(1.0, max(cfg.min_vol_exposure, cfg.target_vol / realized_vol))
+                        exposure = min(exposure, vol_scalar)
+
+                if cfg.use_ew_half_throttle:
+                    ew_px = float(ew_index.loc[dt]) if pd.notna(ew_index.loc[dt]) else np.nan
+                    ew_s = float(ew_sma200.loc[dt]) if pd.notna(ew_sma200.loc[dt]) else np.nan
+                    if pd.notna(ew_px) and pd.notna(ew_s) and (ew_px < ew_s):
+                        exposure = min(exposure, cfg.ew_throttle_cap)
+
+                c_row = p_close.loc[dt]
+                sma_row = sma_200.loc[dt]
+                mdtv_row = mdtv_20.loc[dt]
+                zvol_row = zero_vol_63.loc[dt]
+                vdays_row = valid_days_252.loc[dt]
+                v126_row = vol_126.loc[dt]
+                sc_row = score_df.loc[dt]
+
+                base_elig = (
+                    c_row.notna()
+                    & sma_row.notna()
+                    & (vdays_row >= 252)
+                    & (c_row >= 20.0)
+                    & (zvol_row == 0)
+                )
+                hold_elig = base_elig & (mdtv_row >= 5e7)
+                entry_elig = base_elig & (mdtv_row >= 10e7)
+
                 trend_pass = (c_row > sma_row) & sc_row.notna() & v126_row.notna() & (v126_row > 0)
                 ranked_hold = sc_row[trend_pass & hold_elig].sort_values(ascending=False)
                 ranked_entry = sc_row[trend_pass & entry_elig].sort_values(ascending=False)
@@ -558,27 +599,23 @@ def run_backtest(
                 top_buffer_set = set(ranked_hold.head(cfg.hold_buffer).index)
                 selected: List[str] = []
 
-                # Keep current holdings still inside Top Hold Buffer
                 for sym in positions.keys():
                     if sym in top_buffer_set and not positions[sym].pending_exit:
                         selected.append(sym)
 
-                # Fill remaining slots from Top Entry-eligible candidates
                 for sym in ranked_entry.index:
                     if len(selected) >= cfg.top_k:
                         break
                     if sym not in selected:
                         selected.append(sym)
 
-                # Inverse-volatility weighting
                 if selected:
                     inv_vols = {s: 1.0 / max(0.05, float(v126_row[s])) for s in selected}
                     total_iv = sum(inv_vols.values())
-                    pending_target_weights = {s: v / total_iv for s, v in inv_vols.items()}
+                    pending_target_weights = {s: (v / total_iv) * exposure for s, v in inv_vols.items()}
                 else:
                     pending_target_weights = {}
 
-    # Close remaining open positions at final date strictly for trade-level PF accounting
     for sym, pos in list(positions.items()):
         cpx = p_close.loc[final_sim_date, sym]
         if pd.isna(cpx) or cpx <= 0:
@@ -593,7 +630,7 @@ def run_backtest(
 
 
 # ---------------------------------------------------------------------------
-# Metrics & Automated 6 Kill Gates
+# Metrics & Automated 6 Kill Gates (Native Python Types Only)
 # ---------------------------------------------------------------------------
 def calc_cagr(eq: pd.Series) -> float:
     if len(eq) < 2 or eq.iloc[0] <= 0 or eq.iloc[-1] <= 0:
@@ -601,7 +638,7 @@ def calc_cagr(eq: pd.Series) -> float:
     years = (eq.index[-1] - eq.index[0]).days / 365.25
     if years <= 0:
         return 0.0
-    return (eq.iloc[-1] / eq.iloc[0]) ** (1.0 / years) - 1.0
+    return float((eq.iloc[-1] / eq.iloc[0]) ** (1.0 / years) - 1.0)
 
 
 def calc_max_dd(eq: pd.Series) -> float:
@@ -613,11 +650,11 @@ def calc_max_dd(eq: pd.Series) -> float:
 
 
 def calc_profit_factor(pnls: List[float]) -> float:
-    gains = sum(x for x in pnls if x > 0)
-    losses = abs(sum(x for x in pnls if x < 0))
+    gains = float(sum(x for x in pnls if x > 0))
+    losses = float(abs(sum(x for x in pnls if x < 0)))
     if losses == 0:
         return 99.0 if gains > 0 else 0.0
-    return gains / losses
+    return float(gains / losses)
 
 
 def summarize_metrics(
@@ -634,20 +671,18 @@ def summarize_metrics(
     full_dd = calc_max_dd(eq)
     full_calmar = full_cagr / abs(full_dd) if full_dd < 0 else 0.0
 
-    net_pnls = [t.net_pnl for t in trades]
+    net_pnls = [float(t.net_pnl) for t in trades]
     net_pf = calc_profit_factor(net_pnls)
     ex_top5_pnls = sorted(net_pnls)[:-5] if len(net_pnls) > 5 else net_pnls
     ex_top5_pf = calc_profit_factor(ex_top5_pnls)
 
-    # 2018-2019 Smallcap Winter
     w_eq = eq[(eq.index >= pd.Timestamp(WINTER_START)) & (eq.index <= pd.Timestamp(WINTER_END))]
     winter_dd = calc_max_dd(w_eq) if len(w_eq) > 5 else 0.0
 
-    # Locked OOS (2025-2026)
     oos_eq = eq[eq.index >= pd.Timestamp(OOS_START)]
     oos_cagr = calc_cagr(oos_eq) if len(oos_eq) > 5 else 0.0
     oos_dd = calc_max_dd(oos_eq) if len(oos_eq) > 5 else 0.0
-    oos_pnls = [t.net_pnl for t in trades if t.exit_date >= pd.Timestamp(OOS_START)]
+    oos_pnls = [float(t.net_pnl) for t in trades if t.exit_date >= pd.Timestamp(OOS_START)]
     oos_pf = calc_profit_factor(oos_pnls)
 
     return {
@@ -673,27 +708,27 @@ def summarize_metrics(
 
 
 def evaluate_kill_gates(base: Dict, stress: Optional[Dict]) -> Dict[str, bool]:
-    g1 = base["full_cagr_pct"] >= 27.0
-    g2 = (base["full_calmar"] >= 1.05) and (base["full_maxdd_pct"] >= -28.0)
-    g3 = (
+    g1 = bool(base["full_cagr_pct"] >= 27.0)
+    g2 = bool((base["full_calmar"] >= 1.05) and (base["full_maxdd_pct"] >= -28.0))
+    g3 = bool(
         stress is not None
         and stress["full_cagr_pct"] >= 24.0
         and stress["net_pf"] >= 2.00
     )
-    g4 = base["ex_top5_net_pf"] >= 1.60
-    g5 = base["winter_18_19_dd_pct"] >= -22.0
-    g6 = (
+    g4 = bool(base["ex_top5_net_pf"] >= 1.60)
+    g5 = bool(base["winter_18_19_dd_pct"] >= -22.0)
+    g6 = bool(
         base["oos_cagr_pct"] >= 5.0
         and base["oos_maxdd_pct"] >= -12.0
         and base["oos_net_pf"] >= 1.30
     )
     return {
-        "G1_Alpha_27pct": bool(g1),
-        "G2_Calmar_DD": bool(g2),
-        "G3_Stress_40bps": bool(g3),
-        "G4_ExTop5_PF": bool(g4),
-        "G5_Winter1819": bool(g5),
-        "G6_OOS_2526": bool(g6),
+        "G1_Alpha_27pct": g1,
+        "G2_Calmar_DD": g2,
+        "G3_Stress_40bps": g3,
+        "G4_ExTop5_PF": g4,
+        "G5_Winter1819": g5,
+        "G6_OOS_2526": g6,
         "ALL_PASSED": bool(all([g1, g2, g3, g4, g5, g6])),
     }
 
@@ -714,7 +749,7 @@ def send_telegram(message: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Offline Deterministic Self-Test (Verifies Circuit Locks, Delisting & Costs)
+# Offline Deterministic Self-Test
 # ---------------------------------------------------------------------------
 def run_selftest() -> None:
     print("[SELFTEST] Generating synthetic 14-year NSE dataset with circuit traps & delisting...")
@@ -741,24 +776,22 @@ def run_selftest() -> None:
         syms.append(sym)
         df = make_series(0.18 + (i % 5) * 0.04, 0.25 + (i % 3) * 0.05, 100.0 + i * 5)
         if i == 0:
-            # Inject 4-day lower-circuit lock trap in mid-2020
             idx0 = dates.get_indexer([pd.Timestamp("2020-04-01")], method="nearest")[0]
             for k in range(4):
                 px = df["Close"].iloc[idx0 + k - 1] * 0.95
                 df.iloc[idx0 + k, df.columns.get_indexer(["Open", "High", "Low", "Close"])] = px
         if i == 1:
-            # Inject delisting in 2022
             df = df.loc[: "2022-06-15"]
         raw[sym] = df
 
     panels = build_aligned_panels(raw, syms)
-    cfg = VariantConfig("SELFTEST_V2", "nifty500", top_k=8, hold_buffer=16, use_breadth_gate=True, slippage_bps=20.0)
+    cfg = VariantConfig("SELFTEST_V1C", "nifty500", top_k=10, hold_buffer=20, use_vol_target=True, use_ew_half_throttle=True, slippage_bps=20.0)
     res = run_backtest(cfg, panels, raw["NIFTYBEES.NS"]["Close"], raw["LIQUIDBEES.NS"]["Close"])
+    gates = evaluate_kill_gates(res, res)
+    json.dumps({"base": res, "gates": gates})
     print("[SELFTEST] Result:", json.dumps(res, indent=2))
     assert res["trades"] > 0, "Expected trades in self-test"
     assert res["total_friction_inr"] > 0, "Expected positive friction"
-    gates = evaluate_kill_gates(res, res)
-    json.dumps({"base": res, "gates": gates})
     print("[SELFTEST] PASSED.")
 
 
@@ -766,7 +799,7 @@ def run_selftest() -> None:
 # Main Runner
 # ---------------------------------------------------------------------------
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Engine 1 Adversarial Backtest (NIFTY 500 / Smallcap 250)")
+    parser = argparse.ArgumentParser(description="Engine 1 v2 Adversarial Backtest (Vol Target & Half Throttle)")
     parser.add_argument("--selftest", action="store_true", help="Run offline synthetic verification")
     parser.add_argument("--cache-dir", type=str, default="data_cache", help="Directory for OHLCV cache")
     parser.add_argument("--out", type=str, default="results_engine1_n500.json", help="Output JSON report path")
@@ -801,14 +834,15 @@ def main() -> None:
     panel_n500 = build_aligned_panels(raw_data, n500_pool)
 
     variants = [
-        VariantConfig("V0_CTRL_N200", "nifty200", top_k=10, hold_buffer=20, use_breadth_gate=False, slippage_bps=10.0),
-        VariantConfig("V1_N500_NIFTY", "nifty500", top_k=10, hold_buffer=20, use_breadth_gate=False, slippage_bps=20.0),
-        VariantConfig("V2_N500_BREADTH", "nifty500", top_k=10, hold_buffer=20, use_breadth_gate=True, slippage_bps=20.0),
-        VariantConfig("V3_N500_CONC8", "nifty500", top_k=8, hold_buffer=16, use_breadth_gate=True, use_anti_operator=True, slippage_bps=20.0),
+        VariantConfig("V0_CTRL_N200", "nifty200", top_k=10, hold_buffer=20, slippage_bps=10.0),
+        VariantConfig("V1_N500_NIFTY", "nifty500", top_k=10, hold_buffer=20, slippage_bps=20.0),
+        VariantConfig("V1A_VOL_TARGET", "nifty500", top_k=10, hold_buffer=20, use_vol_target=True, target_vol=0.18, slippage_bps=20.0),
+        VariantConfig("V1B_HALF_THROTTLE", "nifty500", top_k=10, hold_buffer=20, use_ew_half_throttle=True, ew_throttle_cap=0.50, slippage_bps=20.0),
+        VariantConfig("V1C_VOL_AND_HALF", "nifty500", top_k=10, hold_buffer=20, use_vol_target=True, target_vol=0.18, use_ew_half_throttle=True, ew_throttle_cap=0.50, slippage_bps=20.0),
     ]
 
     report = {"variants": {}, "kill_gates": {}}
-    lines = ["ENGINE 1 ADVERSARIAL BACKTEST (2013-2026 | OOS 2025-2026)"]
+    lines = ["ENGINE 1 v2 ADVERSARIAL BACKTEST (2013-2026 | OOS 2025-2026)"]
 
     for cfg in variants:
         panel = panel_n200 if cfg.universe_key == "nifty200" else panel_n500
@@ -821,11 +855,11 @@ def main() -> None:
                 universe_key=cfg.universe_key,
                 top_k=cfg.top_k,
                 hold_buffer=cfg.hold_buffer,
-                use_breadth_gate=cfg.use_breadth_gate,
-                breadth_threshold=cfg.breadth_threshold,
-                use_anti_operator=cfg.use_anti_operator,
-                max_vol_20d=cfg.max_vol_20d,
-                max_lock_days_63d=cfg.max_lock_days_63d,
+                use_vol_target=cfg.use_vol_target,
+                target_vol=cfg.target_vol,
+                min_vol_exposure=cfg.min_vol_exposure,
+                use_ew_half_throttle=cfg.use_ew_half_throttle,
+                ew_throttle_cap=cfg.ew_throttle_cap,
                 slippage_bps=40.0,
                 delist_haircut=0.80,
                 stress_exit_at_low=True,
