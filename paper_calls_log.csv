@@ -1,0 +1,2 @@
+Date,Close,Entry_Zone,Clone_Target,Clone_SL,Clone_SL_xATR,ATR14,ATR_Init_SL,ATR_SL_Pct,RVOL,RSI14,ROC21_Pct,Score,Why,Symbol,Regime_ON
+2026-12-23,4717.0,4702.85 - 4731.15,5000.02,4561.34,1.23,126.2,4527.7,4.01,1.6,69.5,11.7,0.1875,20D breakout (RVOL 1.6x); Stacked MAs (>20E/50E/200S); RSI 69.5 rising (+7.7 vs 5D); MACD > Signal > 0,LTTS,True
