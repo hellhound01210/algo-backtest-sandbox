@@ -1,0 +1,49 @@
+name: Backtest Broker-Call Clone vs ATR-Trailing
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbols_csv:
+        description: "Path to NIFTY 500 symbols CSV in repo"
+        required: false
+        default: "ind_nifty500list.csv"
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: false
+        default: "2018-01-01"
+      end_date:
+        description: "Backtest end date (YYYY-MM-DD)"
+        required: false
+        default: "2026-12-23"
+      oos_start:
+        description: "Locked OOS start date (YYYY-MM-DD)"
+        required: false
+        default: "2025-01-01"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance pyarrow
+
+      - name: Run NIFTY 500 backtest
+        run: |
+          python3 backtest_broker_call_clone.py \
+            --symbols-csv "${{ github.event.inputs.symbols_csv || 'ind_nifty500list.csv' }}" \
+            --start "${{ github.event.inputs.start_date || '2018-01-01' }}" \
+            --end "${{ github.event.inputs.end_date || '2026-12-23' }}" \
+            --oos-start "${{ github.event.inputs.oos_start || '2025-01-01' }}" | tee backtest_output.txt
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat backtest_output.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
