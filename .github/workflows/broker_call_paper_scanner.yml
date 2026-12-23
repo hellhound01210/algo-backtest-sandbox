@@ -1,0 +1,56 @@
+name: Broker-Call Paper Scanner (EOD)
+
+on:
+  schedule:
+    # 10:30 UTC = 16:00 IST (Mon-Fri, 30 min after NSE close)
+    - cron: "30 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      symbols_csv:
+        description: "Path to NIFTY 500 symbols CSV in repo"
+        required: false
+        default: "ind_nifty500list.csv"
+      top_n:
+        description: "Max number of calls to send"
+        required: false
+        default: "10"
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance requests
+
+      - name: Run daily paper-trading scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python3 scanner_broker_call_paper.py \
+            --symbols-csv "${{ github.event.inputs.symbols_csv || 'ind_nifty500list.csv' }}" \
+            --top "${{ github.event.inputs.top_n || '10' }}" \
+            --log-csv paper_calls_log.csv
+
+      - name: Commit updated paper_calls_log.csv
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f paper_calls_log.csv ]; then
+            git add paper_calls_log.csv
+            git diff --staged --quiet || git commit -m "Log EOD paper scanner calls ($(date -u +'%Y-%m-%d'))"
+            git push
+          fi
