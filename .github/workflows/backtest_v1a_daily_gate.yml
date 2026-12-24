@@ -1,0 +1,35 @@
+name: Backtest V1A Daily 3D Crash Gate vs Monthly Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2017-01-01"
+      end_date:
+        description: "Backtest end date (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-23"
+
+jobs:
+  daily_gate_test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -q numpy pandas yfinance
+
+      - name: Run Daily 3D Gate vs Monthly Gate Test
+        run: |
+          python backtest_v1a_daily_gate.py \
+            --csv ind_nifty500list.csv \
+            --start "${{ github.event.inputs.start_date }}" \
+            --end "${{ github.event.inputs.end_date }}"
