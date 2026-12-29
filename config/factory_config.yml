@@ -1,0 +1,34 @@
+data:
+  primary_release_tag: "nifty200-5m-cache"
+  primary_asset: "nifty200_5m_bundle.tar.gz"
+  micro_release_tag: "nifty-1m-cache"
+  micro_asset: "nifty_1m_bundle.tar.gz"
+  benchmark_symbol: "NIFTYBEES"
+  min_bars_per_day: 70
+  min_20d_median_turnover_inr: 250000000
+
+splits:
+  discovery_years: 3.5
+  cv_folds: 5
+  embargo_trading_days: 5
+  vault_months: 18
+
+execution:
+  capital_inr: 500000
+  max_concurrent_slots: 5
+  entry_fill: "next_bar_open"
+  intrabar_conflict_rule: "stop_loss_first"
+  last_entry_ist: "14:30"
+  hard_squareoff_ist: "15:15"
+  integer_shares: true
+
+mis_costs:
+  brokerage_pct: 0.0003
+  brokerage_cap_inr: 20.0
+  stt_sell_pct: 0.00025
+  nse_txn_pct: 0.0000322
+  sebi_pct: 0.000001
+  stamp_buy_pct: 0.00003
+  gst_pct: 0.18
+  slippage_base_bps_per_side: 3.5
+  slippage_stress_bps_per_side: 8.5
