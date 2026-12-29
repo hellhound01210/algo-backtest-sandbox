@@ -3,9 +3,8 @@ import requests
 
 
 def send_telegram_alert(message: str) -> bool:
-    """Sends a plain-text status alert using TELEGRAM_BOT_TOKEN and TELEGRAM_ID."""
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_ID")
+    token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = (os.getenv("TELEGRAM_ID") or "").strip()
     if not token or not chat_id:
         print("[telegram] Skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_ID not set.")
         return False
@@ -18,7 +17,9 @@ def send_telegram_alert(message: str) -> bool:
     }
     try:
         resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
+        if not resp.ok:
+            print(f"[telegram] {resp.status_code}: {resp.text}")
+            return False
         return True
     except Exception as exc:
         print(f"[telegram] Alert failed: {exc}")
