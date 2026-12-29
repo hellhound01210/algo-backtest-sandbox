@@ -1,0 +1,12 @@
+gates:
+  min_trades_per_year: 150
+  max_trades_per_day: 5.0
+  min_pf_base: 1.25
+  min_pf_stress: 1.10
+  min_positive_cv_folds: 4
+  min_fold_pf: 1.05
+  min_dsr_prob: 0.95
+  min_plateau_pass_ratio: 0.70
+  min_1m_expectancy_retention: 0.80
+  vault_min_pf: 1.15
+  vault_max_dd_pct: 15.0
