@@ -1,0 +1,49 @@
+name: Episodic Shock 3-Engine Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Lookback years (e.g. 3 or 5)"
+        required: true
+        default: "5"
+      send_telegram:
+        description: "Send report to Telegram with COPY CODE button?"
+        type: boolean
+        default: true
+
+jobs:
+  run-backtest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sandbox repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install pandas numpy requests yfinance
+
+      - name: Run 3-Engine Episodic Shock Backtester
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          ARGS="--years ${{ github.event.inputs.years }}"
+          if [ "${{ github.event.inputs.send_telegram }}" = "true" ]; then
+            ARGS="$ARGS --send-telegram"
+          fi
+          python episodic_shock_backtester.py $ARGS
+
+      - name: Upload full trade log CSV
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: episodic-backtest-trades
+          path: episodic_backtest_trades.csv
+          retention-days: 14
